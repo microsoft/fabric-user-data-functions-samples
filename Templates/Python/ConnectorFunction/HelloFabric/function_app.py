@@ -1224,7 +1224,11 @@ _ACN_CONNECTORS = {
     "microsoftforms": ("azure.connectors.microsoft_forms", "MicrosoftFormsClient"),
     "planner": ("azure.connectors.planner", "PlannerClient"),
     "azuread": ("azure.connectors.azure_ad", "AzureADClient"),
+    "kusto": ("azure.connectors.kusto", "KustoClient"),
 }
+# Long-running operations (Azure Data Explorer queries) poll until done; the whole
+# poll is bounded so it ends before the function's own execution limit.
+_ACN_LRO_TIMEOUT_SECONDS = 230
 # Keyed by (slug, connectionRuntimeUrl). Deliberately never closed: each client
 # owns an aiohttp pool and a credential, and rebuilding both per invocation
 # would cost a handshake and an IMDS probe.
@@ -1504,6 +1508,7 @@ async def _invoke_acn(slug: str, operations: dict, payload: dict) -> fn.StreamRe
 async def _call_acn(client, methodName: str, kwargs: dict, functionName: str,
                     operation: str) -> fn.StreamResponse:
     from azure.core.async_paging import AsyncItemPaged
+    from azure.core.polling import AsyncLROPoller
     from azure.core.exceptions import ServiceRequestError, ServiceResponseError, ServiceResponseTimeoutError
 
     try:
@@ -1523,6 +1528,8 @@ async def _call_acn(client, methodName: str, kwargs: dict, functionName: str,
             result = json.loads(page.raw_response.text) if page.raw_response.text else None
         else:
             result = await result
+            if isinstance(result, AsyncLROPoller):
+                result = await asyncio.wait_for(result.result(), _ACN_LRO_TIMEOUT_SECONDS)
         document = json.dumps(result) if result is not None else "null"
     except (asyncio.TimeoutError, ServiceResponseTimeoutError):
         logging.warning("%s: operation '%s' timed out", functionName, operation)
@@ -2071,3 +2078,52 @@ async def rayfin_planner_v1(payload: dict) -> fn.StreamResponse:
 @udf.streaming_function()
 async def rayfin_azuread_v1(payload: dict) -> fn.StreamResponse:
     return await _invoke_acn("azuread", _AZUREAD_OPERATIONS, payload)
+
+
+# Azure Data Explorer (Delegated only): the signed-in user's own ACN "kusto"
+# connection, so queries run with that user's cluster permissions. Read-only:
+# write-capable control commands, async control commands and MCP are excluded.
+_KUSTO_CHART_TYPES = ("Html Table", "Pie Chart", "Time Chart", "Bar Chart")
+
+
+def _kusto_request(d: dict) -> dict:
+    request = {name: _required(d, name) for name in ("cluster", "db", "csl")}
+    for name, value in request.items():
+        if not isinstance(value, str):
+            raise ValueError(f"'{name}' must be a string")
+    return request
+
+
+def _kusto_chart_request(d: dict) -> dict:
+    chartType = _required(d, "chartType")
+    if chartType not in _KUSTO_CHART_TYPES:
+        raise ValueError(f"'chartType' must be one of: {', '.join(_KUSTO_CHART_TYPES)}")
+    return {**_kusto_request(d), "chartType": chartType}
+
+
+def _kusto_show_request(d: dict) -> dict:
+    request = _kusto_request(d)
+    if not request["csl"].lstrip().lower().startswith(".show"):
+        raise ValueError("'csl' must be a .show command")
+    return request
+
+
+_KUSTO_OPERATIONS = {
+    "listKustoResultsAsync": ("begin_list_kusto_results", lambda d: {
+        "input": _kusto_request(d),
+    }),
+    "listKustoShowCommandResultsAsync": ("begin_list_kusto_show_command_results", lambda d: {
+        "input": _kusto_show_request(d),
+    }),
+    "listKustoResultsSchemaAsync": ("list_kusto_results_schema", lambda d: {
+        "input": _kusto_request(d),
+    }),
+    "runKustoQueryAndVisualizeResultsAsync": ("begin_run_kusto_query_and_visualize_results", lambda d: {
+        "input": _kusto_chart_request(d),
+    }),
+}
+
+
+@udf.streaming_function()
+async def rayfin_kusto_v1(payload: dict) -> fn.StreamResponse:
+    return await _invoke_acn("kusto", _KUSTO_OPERATIONS, payload)

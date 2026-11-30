@@ -20,7 +20,9 @@ RUNTIME_URL = "https://example.azure-apim.net/apim/x/111111111111111111111111111
 SLUGS = (
     "office365users", "sharepointonline", "office365", "excelonlinebusiness", "teams",
     "onedriveforbusiness", "office365groups", "microsoftforms", "planner", "azuread",
+    "kusto",
 )
+KUSTO = {"cluster": "https://help.kusto.windows.net", "db": "Samples", "csl": "StormEvents | take 1"}
 
 
 class ConnectorException(Exception):
@@ -79,7 +81,7 @@ def _install_stubs():
         "office365": "Office365Client", "excel_online_business": "ExcelOnlineBusinessClient",
         "teams": "TeamsClient", "onedrive_for_business": "OneDriveForBusinessClient",
         "office365_groups": "Office365GroupsClient", "microsoft_forms": "MicrosoftFormsClient",
-        "planner": "PlannerClient", "azure_ad": "AzureADClient",
+        "planner": "PlannerClient", "azure_ad": "AzureADClient", "kusto": "KustoClient",
     }
     for module_name, class_name in clients.items():
         module = types.ModuleType(f"azure.connectors.{module_name}")
@@ -302,16 +304,63 @@ class AcnAdapterTests(unittest.TestCase):
             "teams": "getAllChannelsForTeamAsync", "onedriveforbusiness": "getFileMetadataAsync",
             "office365groups": "listGroupsAsync", "microsoftforms": "listFormsAsync",
             "planner": "listMyTasksAsync", "azuread": "getGroupAsync",
+            "kusto": "listKustoResultsSchemaAsync",
         }
         self.assertEqual(set(operations), set(SLUGS))
         for slug, operation in operations.items():
             with self.subTest(slug=slug):
                 FakeClient.calls, FakeClient.tokens = [], []
-                status, _ = _invoke(slug, operation, accessToken="caller-token", **ids)
+                status, _ = _invoke(slug, operation, accessToken="caller-token", **ids, **KUSTO)
                 self.assertEqual(status, 200)
                 self.assertEqual(FakeClient.tokens[0].token, "caller-token")
                 self.assertEqual(FakeClient.calls[-1], ("close", {}))
         self.assertEqual(app._acn_clients, {})
+
+    def test_kusto_operations_send_wire_bodies(self):
+        _invoke("kusto", "listKustoResultsAsync", **KUSTO)
+        _invoke("kusto", "listKustoShowCommandResultsAsync", **{**KUSTO, "csl": " .show tables"})
+        _invoke("kusto", "listKustoResultsSchemaAsync", **KUSTO)
+        _invoke("kusto", "runKustoQueryAndVisualizeResultsAsync", **KUSTO, chartType="Pie Chart")
+        self.assertEqual(FakeClient.calls, [
+            ("begin_list_kusto_results", {"input": KUSTO}),
+            ("begin_list_kusto_show_command_results", {"input": {**KUSTO, "csl": " .show tables"}}),
+            ("list_kusto_results_schema", {"input": KUSTO}),
+            ("begin_run_kusto_query_and_visualize_results", {"input": {**KUSTO, "chartType": "Pie Chart"}}),
+        ])
+        self.assertEqual(app._ACN_CONNECTORS["kusto"], ("azure.connectors.kusto", "KustoClient"))
+
+    def test_kusto_rejects_invalid_input_before_dispatch(self):
+        cases = (
+            ("listKustoResultsAsync", {**KUSTO, "db": ""}, "'db'"),
+            ("listKustoResultsAsync", {**KUSTO, "csl": 5}, "csl"),
+            ("listKustoShowCommandResultsAsync", KUSTO, r"\.show"),
+            ("runKustoQueryAndVisualizeResultsAsync", KUSTO, "chartType"),
+            ("runKustoQueryAndVisualizeResultsAsync", {**KUSTO, "chartType": "Line"}, "Pie Chart"),
+        )
+        for operation, data, pattern in cases:
+            with self.subTest(operation=operation, pattern=pattern):
+                self.assertBadRequest(_invoke("kusto", operation, **data), pattern)
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_long_running_operations_await_the_poller(self):
+        from azure.core.polling import AsyncLROPoller
+
+        class Poller(AsyncLROPoller):
+            def __init__(self, outcome, delay=0):
+                self.outcome, self.delay = outcome, delay
+
+            async def result(self, timeout=None):
+                await asyncio.sleep(self.delay)
+                return self.outcome
+
+        FakeClient.result = Poller({"value": [{"State": "TEXAS"}]})
+        status, body = _invoke("kusto", "listKustoResultsAsync", **KUSTO)
+        self.assertEqual((status, json.loads(body)), (200, {"value": [{"State": "TEXAS"}]}))
+
+        FakeClient.result = Poller(None, delay=1)
+        with patch.object(app, "_ACN_LRO_TIMEOUT_SECONDS", 0.01), self.assertLogs(level="WARNING"):
+            error = _error(_invoke("kusto", "listKustoResultsAsync", **KUSTO))
+        self.assertEqual((error["code"], error["details"]), ("Timeout", "504"))
 
     def test_outlook_include_attachments_is_opt_in(self):
         _invoke("office365", "getEmailsAsync")
