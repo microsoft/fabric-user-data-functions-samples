@@ -32,11 +32,11 @@
         "data": "Warehouse/standardize_email.py"
       },
       {
-        "name": "Batch mode: Get H3 grid cells in Warehouse T-SQL",
+        "name": "Batch mode: Get geospatial data in Warehouse T-SQL",
         "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to get the H3 hexagon grid cell for latitude/longitude columns.",
         "detail": "Add the h3 library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and use it to group locations, for example for heat maps.",
         "dateAdded": "2026-12-01T00:00:00Z",
-        "data": "Warehouse/get_h3_cell.py"
+        "data": "Warehouse/get_geo_spatial_data.py"
       },
       {
         "name": "Batch mode: Check if points are in a zone in Warehouse T-SQL",
