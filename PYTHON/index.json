@@ -39,11 +39,18 @@
         "data": "Warehouse/get_geo_spatial_data.py"
       },
       {
-        "name": "Batch mode: Check if points are in a zone in Warehouse T-SQL",
-        "description": "Use batch mode so Warehouse T-SQL queries send many rows per call to check whether latitude/longitude points are inside a zone stored as WKT.",
-        "detail": "Add the shapely library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and use it to match locations to territories or delivery zones.",
+        "name": "Batch mode: Get currency exchange rates in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to an external API that returns currency exchange rates to USD.",
+        "detail": "Add the requests library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and use it to convert amounts to USD.",
         "dateAdded": "2026-12-01T00:00:00Z",
-        "data": "Warehouse/is_point_in_zone.py"
+        "data": "Warehouse/get_usd_rate.py"
+      },
+      {
+        "name": "Batch mode: Flag suspicious trips in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to apply business rules that flag suspicious taxi trips in the sample warehouse.",
+        "detail": "Create a warehouse with sample data, publish this function, and then create a T-SQL proxy function with CREATE FUNCTION ... AS EXTERNAL FUNCTION to find billing errors and possible fraud.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/trip_audit_flag.py"
       }
     ]
   },
