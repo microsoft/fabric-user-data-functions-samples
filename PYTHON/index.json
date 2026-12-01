@@ -1,7 +1,7 @@
 [
   {
     "name": "Warehouse",
-    "description": "Sample functions to read from and write data to a warehouse in Fabric.",
+    "description": "Sample functions to read from and write data to a warehouse in Fabric, and to call from T-SQL queries in a warehouse.",
     "data": [
       {
         "name": "Export data from warehouse into a lakehouse",
@@ -16,6 +16,20 @@
         "detail": "Add a warehouse connection to the user data function and then use the function to query data from a warehouse.",
         "dateAdded": "2024-11-05T00:00:00Z",
         "data": "Warehouse/query_data_from_warehouse.py"
+      },
+      {
+        "name": "Standardize contact data from T-SQL",
+        "description": "Use these batch-enabled user data functions in warehouse T-SQL queries to standardize phone numbers to E.164 format and validate email addresses.",
+        "detail": "Add the phonenumbers and email-validator libraries, publish, and then create T-SQL proxy functions in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION. The functions use max_batch_size so the warehouse can send up to 900 rows per request.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/standardize_contact_data_for_warehouse.py"
+      },
+      {
+        "name": "Run geospatial functions from T-SQL",
+        "description": "Use these batch-enabled user data functions in warehouse T-SQL queries to get the H3 grid cell for a location and check whether a point falls inside a zone.",
+        "detail": "Add the h3 and shapely libraries, publish, and then create T-SQL proxy functions in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION. Use them on latitude/longitude columns and zone boundaries stored as WKT, since warehouse tables don't support geography or geometry types.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/geospatial_functions_for_warehouse.py"
       }
     ]
   },
