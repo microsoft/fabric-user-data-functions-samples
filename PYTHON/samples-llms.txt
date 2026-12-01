@@ -6,10 +6,14 @@ This repository contains sample User Data Functions (UDFs) for Microsoft Fabric,
 
 ## Warehouse
 
-Sample functions to read from and write data to a warehouse in Fabric.
+Sample functions to read from and write data to a warehouse in Fabric, and to call from T-SQL queries in a warehouse.
 
 - [Export data from warehouse into a lakehouse](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/export_warehouse_data_to_lakehouse.py): Use this user data function that writes data from a warehouse into a csv file and saves it in a lakehouse
 - [Query data from a warehouse](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/query_data_from_warehouse.py): Use this user data function to query data from a warehouse.
+- [Standardize phone numbers from T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/standardize_phone_number.py): Call this batch-enabled function from warehouse T-SQL queries to convert phone numbers to E.164 format.
+- [Validate email addresses from T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/standardize_email.py): Call this batch-enabled function from warehouse T-SQL queries to validate and normalize email addresses.
+- [Get H3 grid cells from T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/get_h3_cell.py): Call this batch-enabled function from warehouse T-SQL queries to get the H3 hexagon grid cell for latitude/longitude columns.
+- [Check if a point is in a zone from T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/is_point_in_zone.py): Call this batch-enabled function from warehouse T-SQL queries to check whether a latitude/longitude point is inside a zone stored as WKT.
 
 ## Lakehouse
 
