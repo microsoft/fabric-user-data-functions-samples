@@ -18,15 +18,15 @@
         "data": "Warehouse/query_data_from_warehouse.py"
       },
       {
-        "name": "Standardize contact data from T-SQL",
-        "description": "Use these batch-enabled user data functions in warehouse T-SQL queries to standardize phone numbers to E.164 format and validate email addresses.",
+        "name": "Batch mode: Standardize contact data in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to standardize phone numbers to E.164 format and validate email addresses.",
         "detail": "Add the phonenumbers and email-validator libraries, publish, and then create T-SQL proxy functions in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION. The functions use max_batch_size so the warehouse can send up to 900 rows per request.",
         "dateAdded": "2026-12-01T00:00:00Z",
         "data": "Warehouse/standardize_contact_data_for_warehouse.py"
       },
       {
-        "name": "Run geospatial functions from T-SQL",
-        "description": "Use these batch-enabled user data functions in warehouse T-SQL queries to get the H3 grid cell for a location and check whether a point falls inside a zone.",
+        "name": "Batch mode: Run geospatial functions in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send many rows per call to get the H3 grid cell for a location and check whether a point falls inside a zone.",
         "detail": "Add the h3 and shapely libraries, publish, and then create T-SQL proxy functions in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION. Use them on latitude/longitude columns and zone boundaries stored as WKT, since warehouse tables don't support geography or geometry types.",
         "dateAdded": "2026-12-01T00:00:00Z",
         "data": "Warehouse/geospatial_functions_for_warehouse.py"
