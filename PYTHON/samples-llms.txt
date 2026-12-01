@@ -6,10 +6,14 @@ This repository contains sample User Data Functions (UDFs) for Microsoft Fabric,
 
 ## Warehouse
 
-Sample functions to read from and write data to a warehouse in Fabric.
+Sample functions to read from and write data to a warehouse in Fabric, and to call from T-SQL queries in a warehouse.
 
 - [Export data from warehouse into a lakehouse](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/export_warehouse_data_to_lakehouse.py): Use this user data function that writes data from a warehouse into a csv file and saves it in a lakehouse
 - [Query data from a warehouse](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/query_data_from_warehouse.py): Use this user data function to query data from a warehouse.
+- [Batch mode: Standardize phone numbers in Warehouse T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/standardize_phone_number.py): Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to convert phone numbers to E.164 format.
+- [Batch mode: Validate email addresses in Warehouse T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/standardize_email.py): Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to validate and normalize email addresses.
+- [Batch mode: Get geospatial data in Warehouse T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/get_geo_spatial_data.py): Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to get the H3 hexagon grid cell for latitude/longitude columns.
+- [Batch mode: Check if points are in a zone in Warehouse T-SQL](https://raw.githubusercontent.com/microsoft/fabric-user-data-functions-samples/refs/heads/main/PYTHON/Warehouse/is_point_in_zone.py): Use batch mode so Warehouse T-SQL queries send many rows per call to check whether latitude/longitude points are inside a zone stored as WKT.
 
 ## Lakehouse
 
