@@ -1,11 +1,9 @@
 name: Validate zip permissions
 
+# Runs on every PR (no paths filter) because check-zips is a required check;
+# a skipped workflow never reports a status and blocks merging.
 on:
   pull_request:
-    paths:
-      - '**/*.zip'
-      - '.github/scripts/check_zip_permissions.py'
-      - '.github/workflows/validate-zips.yml'
 
 permissions:
   contents: read
