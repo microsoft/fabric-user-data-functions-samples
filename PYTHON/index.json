@@ -1,7 +1,7 @@
 [
   {
     "name": "Warehouse",
-    "description": "Sample functions to read from and write data to a warehouse in Fabric.",
+    "description": "Sample functions to read from and write data to a warehouse in Fabric, and to call from T-SQL queries in a warehouse.",
     "data": [
       {
         "name": "Export data from warehouse into a lakehouse",
@@ -16,6 +16,41 @@
         "detail": "Add a warehouse connection to the user data function and then use the function to query data from a warehouse.",
         "dateAdded": "2024-11-05T00:00:00Z",
         "data": "Warehouse/query_data_from_warehouse.py"
+      },
+      {
+        "name": "Batch mode: Standardize phone numbers in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to convert phone numbers to E.164 format.",
+        "detail": "Add the phonenumbers library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and call it on a phone number column.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/standardize_phone_number.py"
+      },
+      {
+        "name": "Batch mode: Validate email addresses in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to validate and normalize email addresses.",
+        "detail": "Add the email-validator library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and call it on an email column.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/standardize_email.py"
+      },
+      {
+        "name": "Batch mode: Get geospatial data in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to get the H3 hexagon grid cell for latitude/longitude columns.",
+        "detail": "Add the h3 library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and use it to group locations, for example for heat maps.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/get_geo_spatial_data.py"
+      },
+      {
+        "name": "Batch mode: Get currency exchange rates in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to an external API that returns currency exchange rates to USD.",
+        "detail": "Add the requests library and publish. Then create a T-SQL proxy function in your warehouse with CREATE FUNCTION ... AS EXTERNAL FUNCTION and use it to convert amounts to USD.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/get_usd_rate.py"
+      },
+      {
+        "name": "Batch mode: Flag suspicious trips in Warehouse T-SQL",
+        "description": "Use batch mode so Warehouse T-SQL queries send up to 900 rows per call to apply business rules that flag suspicious taxi trips in the sample warehouse.",
+        "detail": "Create a warehouse with sample data, publish this function, and then create a T-SQL proxy function with CREATE FUNCTION ... AS EXTERNAL FUNCTION to find billing errors and possible fraud.",
+        "dateAdded": "2026-12-01T00:00:00Z",
+        "data": "Warehouse/trip_audit_flag.py"
       }
     ]
   },
