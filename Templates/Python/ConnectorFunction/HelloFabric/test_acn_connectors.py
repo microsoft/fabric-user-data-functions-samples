@@ -20,9 +20,10 @@ RUNTIME_URL = "https://example.azure-apim.net/apim/x/111111111111111111111111111
 SLUGS = (
     "office365users", "sharepointonline", "office365", "excelonlinebusiness", "teams",
     "onedriveforbusiness", "office365groups", "microsoftforms", "planner", "azuread",
-    "kusto",
+    "kusto", "visualstudioteamservices",
 )
 KUSTO = {"cluster": "https://help.kusto.windows.net", "db": "Samples", "csl": "StormEvents | take 1"}
+ADO = {"account": "contoso", "project": "Demo"}
 
 
 class ConnectorException(Exception):
@@ -82,6 +83,7 @@ def _install_stubs():
         "teams": "TeamsClient", "onedrive_for_business": "OneDriveForBusinessClient",
         "office365_groups": "Office365GroupsClient", "microsoft_forms": "MicrosoftFormsClient",
         "planner": "PlannerClient", "azure_ad": "AzureADClient", "kusto": "KustoClient",
+        "visual_studio_team_services": "VisualStudioTeamServicesClient",
     }
     for module_name, class_name in clients.items():
         module = types.ModuleType(f"azure.connectors.{module_name}")
@@ -305,6 +307,7 @@ class AcnAdapterTests(unittest.TestCase):
             "office365groups": "listGroupsAsync", "microsoftforms": "listFormsAsync",
             "planner": "listMyTasksAsync", "azuread": "getGroupAsync",
             "kusto": "listKustoResultsSchemaAsync",
+            "visualstudioteamservices": "listAccountsAsync",
         }
         self.assertEqual(set(operations), set(SLUGS))
         for slug, operation in operations.items():
@@ -340,6 +343,51 @@ class AcnAdapterTests(unittest.TestCase):
         for operation, data, pattern in cases:
             with self.subTest(operation=operation, pattern=pattern):
                 self.assertBadRequest(_invoke("kusto", operation, **data), pattern)
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_azure_devops_operations_send_sdk_arguments(self):
+        _invoke("visualstudioteamservices", "listAccountsAsync")
+        _invoke("visualstudioteamservices", "listTeamMembersAsync", **ADO, team="Core")
+        _invoke("visualstudioteamservices", "searchWorkItemsAsync", **ADO, searchText="bug", top="5",
+                includeFacets="false")
+        _invoke("visualstudioteamservices", "listWorkItemsAsync", **ADO, workItemIds=[1, "2"])
+        _invoke("visualstudioteamservices", "getPipelineRunAsync", **ADO, pipelineId="3", runId=4)
+        _invoke("visualstudioteamservices", "createWorkItemAsync", **ADO, workItemType="Task",
+                request={"title": "Demo", "priority": 2})
+        _invoke("visualstudioteamservices", "updateWorkItemAsync", account="contoso", workItemId="9",
+                request={"title": "Renamed"})
+        _invoke("visualstudioteamservices", "createWorkItemCommentAsync", **ADO, workItemId=9, text="hi")
+        self.assertEqual(FakeClient.calls, [
+            ("list_accounts", {}),
+            ("list_team_members", {**ADO, "team": "Core"}),
+            ("search_work_items", {**ADO, "input": {"searchText": "bug", "$top": 5, "includeFacets": False}}),
+            ("list_work_items", {**ADO, "work_item_ids": "1,2", "work_item_type": None}),
+            ("get_pipeline_run", {**ADO, "pipeline_id": 3, "run_id": 4}),
+            ("create_work_item", {**ADO, "type_": "Task", "input": {"title": "Demo", "priority": 2},
+                                  "should_return_all_fields": False}),
+            ("update_work_item", {"account": "contoso", "id": "9", "input": {"title": "Renamed"},
+                                  "project": None, "type_": None}),
+            ("create_work_item_comment", {**ADO, "work_item_id": 9, "input": {"text": "hi"}}),
+        ])
+        self.assertEqual(app._ACN_CONNECTORS["visualstudioteamservices"], (
+            "azure.connectors.visual_studio_team_services", "VisualStudioTeamServicesClient"))
+
+    def test_azure_devops_rejects_invalid_input_before_dispatch(self):
+        cases = (
+            ("listProjectsAsync", {}, "'account'"),
+            ("listTeamsAsync", {"account": "contoso"}, "'project'"),
+            ("getBuildAsync", {**ADO, "buildId": "1.5"}, "buildId"),
+            ("getBuildAsync", {**ADO, "buildId": True}, "buildId"),
+            ("listWorkItemsAsync", {**ADO, "workItemIds": "1,x"}, "workItemIds"),
+            ("searchWorkItemsAsync", ADO, "searchText"),
+            ("createWorkItemAsync", {**ADO, "workItemType": "Task", "request": {"priority": 1}}, "title"),
+            ("updateWorkItemAsync", {**ADO, "workItemId": 1, "request": "x"}, "request"),
+            ("createWorkItemCommentAsync", {**ADO, "workItemId": 1}, "'text'"),
+            ("deleteWorkItemAsync", ADO, "listAccountsAsync"),
+        )
+        for operation, data, pattern in cases:
+            with self.subTest(operation=operation, pattern=pattern):
+                self.assertBadRequest(_invoke("visualstudioteamservices", operation, **data), pattern)
         self.assertEqual(FakeClient.calls, [])
 
     def test_long_running_operations_await_the_poller(self):
