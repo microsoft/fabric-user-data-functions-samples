@@ -37,6 +37,9 @@ INPUT = {
     "fetchOnlyUnread": False, "isSearchTermRequired": False,
     "cluster": "https://help.kusto.windows.net", "db": "Samples", "csl": ".show tables",
     "chartType": "Pie Chart",
+    "account": "contoso", "project": "Demo", "team": "Core", "searchText": "bug",
+    "workItemId": "7", "workItemIds": "7,8", "workItemType": "Task", "queryId": "q",
+    "repository": "repo", "buildId": "1", "pipelineId": "2", "runId": "3", "text": "hi",
 }
 
 
