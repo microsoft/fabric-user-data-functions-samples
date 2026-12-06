@@ -565,13 +565,15 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 
 
 # ---------------------------------------------------------------------------
-# Eventhouse -- saved, parameterized queries
+# Eventhouse -- saved, parameterized queries, and ad hoc queries on datasets
 # ---------------------------------------------------------------------------
 # Next to operation and input, the host adds payload fields that the caller
 # cannot write:
 #   additionalPayload: the connector settings saved by the app builder
 #       {"queryServiceUri": ..., "database": <KQL database item ID>,
-#        "queries": {queryId: {"operation", "text", "parameters", "roles"}}}
+#        "queries": {queryId: {"operation", "text", "parameters", "roles"}},
+#        "datasets": {datasetId: {"table" | "query", "roles", "maxRows",
+#                                 "timeoutSeconds"}}}
 #   binding (optional): the invocation the host authorized, e.g. {"function", "operation", ...}
 #   callerContext (optional): the caller {"isAuthenticated": bool, "roles": [...]}.
 #       Without it, the caller counts as signed in with no custom roles. The
@@ -581,9 +583,24 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 # The caller selects a saved template by queryId and supplies typed values. The
 # template text is sent unchanged and the values travel as Kusto query
 # parameters, so a value can never change the query.
+#
+# executeAdhocQuery is the one operation that accepts caller text. The caller
+# names one saved dataset and supplies a pipeline that continues from it. The
+# adapter sends the saved base as a view, a restrict access statement for that
+# view only, and then the pipeline. Three layers keep the pipeline inside the
+# dataset:
+#   - restrict access hides every other table, function, view and database;
+#   - the request options stop external data, callouts, impersonation, sandbox
+#     code, remote entities and cursors, which restrict access does not hide;
+#   - the adapter accepts one pipeline only (a ';' can start a set statement
+#     that removes a limit), with listed plugins and without the functions that
+#     read outside the dataset.
+# A saved query never accepts caller text, and a dataset is never reachable
+# through a queryId.
 _EVENTHOUSE_TARGET_FIELD = "queryServiceUri"
 _EVENTHOUSE_DATABASE_FIELD = "database"
 _EVENTHOUSE_QUERIES_FIELD = "queries"
+_EVENTHOUSE_DATASETS_FIELD = "datasets"
 _EVENTHOUSE_SETTINGS_PAYLOAD_FIELD = "additionalPayload"
 _EVENTHOUSE_BINDING_PAYLOAD_FIELD = "binding"
 _EVENTHOUSE_CALLER_PAYLOAD_FIELD = "callerContext"
@@ -592,6 +609,7 @@ _EVENTHOUSE_AUTHENTICATED_FIELD = "isAuthenticated"
 _EVENTHOUSE_ROLES_FIELD = "roles"
 _EVENTHOUSE_SETTINGS_FIELDS = frozenset({
     _EVENTHOUSE_TARGET_FIELD, _EVENTHOUSE_DATABASE_FIELD, _EVENTHOUSE_QUERIES_FIELD,
+    _EVENTHOUSE_DATASETS_FIELD,
 })
 _EVENTHOUSE_TEMPLATE_REQUIRED_FIELDS = frozenset({"operation", "text", "parameters"})
 _EVENTHOUSE_TEMPLATE_FIELDS = _EVENTHOUSE_TEMPLATE_REQUIRED_FIELDS | {"roles"}
@@ -605,6 +623,44 @@ _EVENTHOUSE_INPUT_FIELDS = frozenset({
     "queryId", "parameters", "clientRequestId", "workspaceId", "itemId", "baasItemId",
 })
 _EVENTHOUSE_ROUTES = {"executeQuery": "query", "executeCommand": "mgmt"}
+# The ad hoc operation is not a template operation, so it is not in the routes
+# above: a saved template can never name it.
+_EVENTHOUSE_ADHOC_OPERATION = "executeAdhocQuery"
+_EVENTHOUSE_ADHOC_INPUT_FIELDS = frozenset({
+    "datasetId", "text", "clientRequestId", "workspaceId", "itemId", "baasItemId",
+})
+_EVENTHOUSE_DATASET_FIELDS = frozenset({"table", "query", "roles", "maxRows", "timeoutSeconds"})
+_EVENTHOUSE_MAXIMUM_DATASETS = 256
+_EVENTHOUSE_ADHOC_DEFAULT_ROWS = 10000
+_EVENTHOUSE_ADHOC_MAXIMUM_ROWS = 100000
+_EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS = 30
+# Kusto must stop the query before the function reaches its own 240 seconds.
+_EVENTHOUSE_ADHOC_MAXIMUM_TIMEOUT_SECONDS = 180
+_EVENTHOUSE_ADHOC_MAXIMUM_RESULT_BYTES = 16777216
+_EVENTHOUSE_ADHOC_VIEW = "Dataset"
+# restrict access does not hide these, and they read outside the dataset: the
+# stored query results of the identity that runs the query, external storage,
+# and functions that describe that identity, the cluster or the database.
+_EVENTHOUSE_ADHOC_DENIED_PATTERN = re.compile(
+    r"\b(?:stored_query_result|externaldata"
+    r"|current_(?:principal(?:_details|_is_member_of)?|cluster_endpoint|database|node_id))\b",
+    re.ASCII | re.IGNORECASE,
+)
+# Plugins that compute on their input only. A plugin that calls a service, reads
+# storage, runs code or runs another query is not in this list.
+_EVENTHOUSE_ADHOC_PLUGINS = (
+    "active_users_count", "activity_counts_metrics", "activity_engagement", "activity_metrics",
+    "autocluster", "bag_unpack", "basket", "dcount_intersect", "diffpatterns",
+    "diffpatterns_text", "funnel_sequence", "funnel_sequence_completion", "geo_line_lookup",
+    "geo_polygon_lookup", "ipv4_lookup", "ipv6_lookup", "new_activity_metrics", "pivot",
+    "preview", "rolling_percentile", "rows_near", "sequence_detect", "session_count",
+    "sliding_window_counts",
+)
+# Matches an evaluate that is not directly followed by a listed plugin call.
+_EVENTHOUSE_ADHOC_PLUGIN_PATTERN = re.compile(
+    r"\bevaluate\b(?![ \t\r\n]+(?:" + "|".join(_EVENTHOUSE_ADHOC_PLUGINS) + r")[ \t\r\n]*\()",
+    re.ASCII | re.IGNORECASE,
+)
 _EVENTHOUSE_MAXIMUM_TEMPLATES = 256
 _EVENTHOUSE_MAXIMUM_TEXT_LENGTH = 65536
 _EVENTHOUSE_MAXIMUM_PARAMETERS = 128
@@ -633,6 +689,7 @@ _EVENTHOUSE_COMMAND_SPACE = r"[ \t\r\n]+"
 _EVENTHOUSE_ENTITY_NAME = (
     r"(?:[A-Za-z_][A-Za-z0-9_]{0,127}|\['[A-Za-z_][A-Za-z0-9_ .-]{0,127}'\])"
 )
+_EVENTHOUSE_TABLE_PATTERN = re.compile(_EVENTHOUSE_ENTITY_NAME, re.ASCII)
 # Database-scoped metadata commands only: no details forms, external tables,
 # comments, pipes or further statements.
 _EVENTHOUSE_METADATA_COMMAND_PATTERN = re.compile(
@@ -812,24 +869,111 @@ def _eventhouse_validate_template(query_id: str, template: object) -> None:
 
     if "roles" not in template:
         return
-    roles = template["roles"]
-    if (
-        not isinstance(roles, list)
-        or not 0 < len(roles) <= _EVENTHOUSE_MAXIMUM_ROLES
-        or any(
-            not isinstance(role, str)
-            or _eventhouse_is_blank(role)
-            or _eventhouse_length(role) > _EVENTHOUSE_MAXIMUM_ROLE_LENGTH
-            or role != role.strip(_EVENTHOUSE_WHITESPACE)
-            or _eventhouse_has_control(role)
-            for role in roles
-        )
-        or len(set(roles)) != len(roles)
-    ):
+    if not _eventhouse_roles_are_valid(template["roles"]):
         raise _eventhouse_invalid_policy(
             f"Query '{query_id}': roles must be 1 to 128 distinct, nonblank names of at most "
             "128 characters without surrounding white space or control characters."
         )
+
+
+def _eventhouse_roles_are_valid(roles: object) -> bool:
+    return (
+        isinstance(roles, list)
+        and 0 < len(roles) <= _EVENTHOUSE_MAXIMUM_ROLES
+        and all(
+            isinstance(role, str)
+            and not _eventhouse_is_blank(role)
+            and _eventhouse_length(role) <= _EVENTHOUSE_MAXIMUM_ROLE_LENGTH
+            and role == role.strip(_EVENTHOUSE_WHITESPACE)
+            and not _eventhouse_has_control(role)
+            for role in roles
+        )
+        and len(set(roles)) == len(roles)
+    )
+
+
+def _eventhouse_is_limit(value: object, maximum: int) -> bool:
+    return type(value) is int and 0 < value <= maximum
+
+
+def _eventhouse_validate_dataset(dataset_id: str, dataset: object) -> None:
+    if (
+        not isinstance(dataset, dict)
+        or not set(dataset) <= _EVENTHOUSE_DATASET_FIELDS
+        or ("table" in dataset) == ("query" in dataset)
+    ):
+        raise _eventhouse_invalid_policy(
+            f"Dataset '{dataset_id}': a dataset requires exactly one of table or query, and "
+            "accepts only roles, maxRows, and timeoutSeconds besides."
+        )
+
+    if "table" in dataset:
+        table = dataset["table"]
+        if not isinstance(table, str) or _EVENTHOUSE_TABLE_PATTERN.fullmatch(table) is None:
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': table must be one table name of the bound database, "
+                "as an identifier or in the form ['name']."
+            )
+    else:
+        query = dataset["query"]
+        if (
+            not isinstance(query, str)
+            or _eventhouse_is_blank(query)
+            or _eventhouse_length(query) > _EVENTHOUSE_MAXIMUM_TEXT_LENGTH
+            or "\0" in query
+        ):
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': query must be nonblank, contain no NUL, and not "
+                "exceed 65536 characters."
+            )
+        if "/*" in query:
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': KQL supports only // comments."
+            )
+        if ";" in query or not _eventhouse_is_query_text(query):
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': query must be one tabular expression, without "
+                "statements, the ';' separator, or management commands."
+            )
+
+    if "roles" in dataset and not _eventhouse_roles_are_valid(dataset["roles"]):
+        raise _eventhouse_invalid_policy(
+            f"Dataset '{dataset_id}': roles must be 1 to 128 distinct, nonblank names of at "
+            "most 128 characters without surrounding white space or control characters."
+        )
+    if "maxRows" in dataset and not _eventhouse_is_limit(
+        dataset["maxRows"], _EVENTHOUSE_ADHOC_MAXIMUM_ROWS
+    ):
+        raise _eventhouse_invalid_policy(
+            f"Dataset '{dataset_id}': maxRows must be an integer from 1 to 100000."
+        )
+    if "timeoutSeconds" in dataset and not _eventhouse_is_limit(
+        dataset["timeoutSeconds"], _EVENTHOUSE_ADHOC_MAXIMUM_TIMEOUT_SECONDS
+    ):
+        raise _eventhouse_invalid_policy(
+            f"Dataset '{dataset_id}': timeoutSeconds must be an integer from 1 to 180."
+        )
+
+
+def _eventhouse_datasets(settings: dict) -> dict:
+    if _EVENTHOUSE_DATASETS_FIELD not in settings:
+        return {}
+    datasets = settings[_EVENTHOUSE_DATASETS_FIELD]
+    if not isinstance(datasets, dict) or not datasets:
+        raise _eventhouse_invalid_policy(
+            "datasets must be a nonempty object of dataset IDs; omit it when the connector "
+            "has no datasets."
+        )
+    if len(datasets) > _EVENTHOUSE_MAXIMUM_DATASETS:
+        raise _eventhouse_invalid_policy("A query policy supports at most 256 datasets.")
+    for dataset_id, dataset in datasets.items():
+        if not _eventhouse_is_identifier(dataset_id):
+            raise _eventhouse_invalid_policy(
+                "Dataset IDs must be simple identifiers of 1 to 128 characters with a dataset "
+                "object."
+            )
+        _eventhouse_validate_dataset(dataset_id, dataset)
+    return datasets
 
 
 def _eventhouse_settings(settings: object) -> tuple:
@@ -842,7 +986,8 @@ def _eventhouse_settings(settings: object) -> tuple:
         )
     if not isinstance(settings, dict) or not set(settings) <= _EVENTHOUSE_SETTINGS_FIELDS:
         raise _eventhouse_invalid_policy(
-            "Eventhouse connector settings accept only queryServiceUri, database, and queries."
+            "Eventhouse connector settings accept only queryServiceUri, database, queries, "
+            "and datasets."
         )
 
     endpoint = _eventhouse_endpoint(settings.get(_EVENTHOUSE_TARGET_FIELD))
@@ -854,8 +999,10 @@ def _eventhouse_settings(settings: object) -> tuple:
     if not isinstance(database, str) or _EVENTHOUSE_GUID_PATTERN.fullmatch(database) is None:
         raise _eventhouse_invalid_target("database must be the KQL database item ID.")
 
-    queries = settings.get(_EVENTHOUSE_QUERIES_FIELD)
-    if not isinstance(queries, dict) or not queries:
+    datasets = _eventhouse_datasets(settings)
+    # A connector that has datasets can omit the saved queries.
+    queries = settings.get(_EVENTHOUSE_QUERIES_FIELD, {} if datasets else None)
+    if not isinstance(queries, dict) or not (queries or datasets):
         raise _EventhouseError(
             "QUERY_POLICY_REQUIRED",
             "Eventhouse requires a nonempty queries policy. Declare named templates and "
@@ -870,7 +1017,7 @@ def _eventhouse_settings(settings: object) -> tuple:
                 "Query IDs must be simple identifiers of 1 to 128 characters with a template object."
             )
         _eventhouse_validate_template(query_id, template)
-    return endpoint, database, queries
+    return endpoint, database, queries, datasets
 
 
 def _eventhouse_caller(context: object) -> tuple:
@@ -1021,10 +1168,136 @@ def _eventhouse_binding(binding: object, operation: object) -> None:
         )
 
 
+def _eventhouse_authorize(is_authenticated: bool, caller_roles: list, permitted_roles: list,
+                          subject: str) -> None:
+    if not is_authenticated or any(
+        _eventhouse_role(role) == _EVENTHOUSE_ANONYMOUS_ROLE for role in caller_roles
+    ):
+        raise _EventhouseError(
+            "QUERY_ROLE_NOT_ALLOWED",
+            f"An authenticated caller with a permitted {subject} role is required.",
+            details="403",
+        )
+    roles = {_eventhouse_role(role) for role in caller_roles} | {_EVENTHOUSE_AUTHENTICATED_ROLE}
+    if not any(_eventhouse_role(role) in roles for role in permitted_roles):
+        raise _EventhouseError(
+            "QUERY_ROLE_NOT_ALLOWED",
+            f"The caller role is not permitted for this {subject}.",
+            details="403",
+        )
+
+
+def _eventhouse_client_request_id(input_data: dict) -> str:
+    if "clientRequestId" not in input_data:
+        return f"KPC.rayfin_eventhouse_v1;{uuid.uuid4()}"
+    client_request_id = input_data["clientRequestId"]
+    if (
+        not isinstance(client_request_id, str)
+        or _eventhouse_is_blank(client_request_id)
+        or len(client_request_id) > _EVENTHOUSE_MAXIMUM_REQUEST_ID_LENGTH
+        or not client_request_id.isascii()
+        or _eventhouse_has_control(client_request_id)
+    ):
+        raise _eventhouse_invalid_input(
+            "clientRequestId must be a nonblank ASCII string of at most 256 characters "
+            "without control characters."
+        )
+    return client_request_id
+
+
+def _eventhouse_adhoc_pipeline(text: object) -> str:
+    if (
+        not isinstance(text, str)
+        or _eventhouse_is_blank(text)
+        or _eventhouse_length(text) > _EVENTHOUSE_MAXIMUM_TEXT_LENGTH
+        or "\0" in text
+        or _eventhouse_has_lone_surrogate(text)
+    ):
+        raise _eventhouse_invalid_input(
+            "text must be a nonblank string of at most 65536 characters without NUL."
+        )
+    if not text.lstrip("".join(_EVENTHOUSE_LEADING_SPACE)).startswith("|"):
+        raise _eventhouse_invalid_input(
+            "text must continue the dataset: start it with the '|' of the first operator."
+        )
+    # A ';' ends the dataset pipeline and starts a statement. Statements can
+    # change request limits (set notruncation), which Kusto does not refuse.
+    if ";" in text or "/*" in text:
+        raise _eventhouse_invalid_input(
+            "text must be one pipeline: the ';' separator and /* comments are not accepted."
+        )
+    if _EVENTHOUSE_ADHOC_DENIED_PATTERN.search(text):
+        raise _eventhouse_invalid_input(
+            "text must not use stored_query_result, externaldata, or the current_principal, "
+            "current_cluster_endpoint, current_database, and current_node_id functions."
+        )
+    if _EVENTHOUSE_ADHOC_PLUGIN_PATTERN.search(text):
+        raise _eventhouse_invalid_input(
+            "text can use evaluate only as 'evaluate <plugin>(', without hints, with one of: "
+            + ", ".join(_EVENTHOUSE_ADHOC_PLUGINS) + "."
+        )
+    return text
+
+
+def _eventhouse_adhoc_request(endpoint: str, database: str, datasets: dict, input_data: dict,
+                              is_authenticated: bool, caller_roles: list) -> tuple:
+    dataset_id = input_data.get("datasetId")
+    if not _eventhouse_is_identifier(dataset_id):
+        raise _eventhouse_invalid_input("A simple identifier datasetId is required.")
+    dataset = datasets.get(dataset_id)
+    if dataset is None:
+        raise _EventhouseError(
+            "DATASET_NOT_ALLOWED",
+            "The requested dataset is not available for this connector.",
+            details="403",
+        )
+    _eventhouse_authorize(
+        is_authenticated, caller_roles,
+        dataset.get("roles", [_EVENTHOUSE_AUTHENTICATED_ROLE]), "dataset",
+    )
+    pipeline = _eventhouse_adhoc_pipeline(input_data.get("text"))
+    client_request_id = _eventhouse_client_request_id(input_data)
+
+    # The base is on its own lines, so a // comment at its end cannot hide the
+    # closing brace. The view can read the tables of its base; after the
+    # restrict statement the pipeline can read only the view.
+    view = _EVENTHOUSE_ADHOC_VIEW
+    base = dataset["table"] if "table" in dataset else dataset["query"]
+    timeout = dataset.get("timeoutSeconds", _EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS)
+    body = {
+        "db": database,
+        "csl": (
+            f"let {view} = view() {{\n{base}\n}};\n"
+            f"restrict access to ({view});\n"
+            f"{view}\n{pipeline}"
+        ),
+        "properties": json.dumps({
+            "Options": {
+                "request_readonly": True,
+                "request_readonly_hardline": True,
+                "request_remote_entities_disabled": True,
+                "request_callout_disabled": True,
+                "request_sandboxed_execution_disabled": True,
+                "request_external_data_disabled": True,
+                "request_external_table_disabled": True,
+                "request_impersonation_disabled": True,
+                "query_cursor_disabled": True,
+                "servertimeout": "%02d:%02d:%02d" % (
+                    timeout // 3600, timeout % 3600 // 60, timeout % 60
+                ),
+                "truncationmaxrecords": dataset.get("maxRows", _EVENTHOUSE_ADHOC_DEFAULT_ROWS),
+                "truncationmaxsize": _EVENTHOUSE_ADHOC_MAXIMUM_RESULT_BYTES,
+            },
+            "Parameters": {},
+        }),
+    }
+    return f"{endpoint}/v1/rest/query", body, client_request_id
+
+
 def _eventhouse_request(payload: object) -> tuple:
     if not isinstance(payload, dict):
         raise _eventhouse_invalid_input("The request payload must be an object.")
-    endpoint, database, queries = _eventhouse_settings(
+    endpoint, database, queries, datasets = _eventhouse_settings(
         payload.get(_EVENTHOUSE_SETTINGS_PAYLOAD_FIELD)
     )
     if _EVENTHOUSE_BINDING_PAYLOAD_FIELD in payload:
@@ -1036,12 +1309,20 @@ def _eventhouse_request(payload: object) -> tuple:
     else:
         is_authenticated, caller_roles = True, []
 
+    adhoc = payload.get("operation") == _EVENTHOUSE_ADHOC_OPERATION
     if (
         not set(payload) <= _EVENTHOUSE_PAYLOAD_FIELDS
         or not isinstance(payload.get("operation"), str)
         or not isinstance(payload.get("input"), dict)
-        or not set(payload["input"]) <= _EVENTHOUSE_INPUT_FIELDS
+        or not set(payload["input"])
+        <= (_EVENTHOUSE_ADHOC_INPUT_FIELDS if adhoc else _EVENTHOUSE_INPUT_FIELDS)
     ):
+        if adhoc:
+            raise _eventhouse_invalid_input(
+                "Supply only operation and input containing datasetId, text, and "
+                "clientRequestId; queryId, parameters, routing, options, and roles are not "
+                "accepted."
+            )
         raise _eventhouse_invalid_input(
             "Supply only operation and input containing queryId, parameters, and "
             "clientRequestId; raw text, routing, options, and roles are not accepted."
@@ -1056,6 +1337,11 @@ def _eventhouse_request(payload: object) -> tuple:
             "The configured KQL database does not match the saved connector settings."
         )
 
+    if adhoc:
+        return _eventhouse_adhoc_request(
+            endpoint, database, datasets, input_data, is_authenticated, caller_roles
+        )
+
     query_id = input_data.get("queryId")
     if not _eventhouse_is_identifier(query_id):
         raise _eventhouse_invalid_input("A simple identifier queryId is required.")
@@ -1068,22 +1354,10 @@ def _eventhouse_request(payload: object) -> tuple:
             details="403",
         )
 
-    if not is_authenticated or any(
-        _eventhouse_role(role) == _EVENTHOUSE_ANONYMOUS_ROLE for role in caller_roles
-    ):
-        raise _EventhouseError(
-            "QUERY_ROLE_NOT_ALLOWED",
-            "An authenticated caller with a permitted template role is required.",
-            details="403",
-        )
-    roles = {_eventhouse_role(role) for role in caller_roles} | {_EVENTHOUSE_AUTHENTICATED_ROLE}
-    template_roles = template.get("roles", [_EVENTHOUSE_AUTHENTICATED_ROLE])
-    if not any(_eventhouse_role(role) in roles for role in template_roles):
-        raise _EventhouseError(
-            "QUERY_ROLE_NOT_ALLOWED",
-            "The caller role is not permitted for this template.",
-            details="403",
-        )
+    _eventhouse_authorize(
+        is_authenticated, caller_roles,
+        template.get("roles", [_EVENTHOUSE_AUTHENTICATED_ROLE]), "template",
+    )
 
     if "parameters" in input_data and not isinstance(input_data["parameters"], dict):
         raise _eventhouse_invalid_input("Parameters must be an object of non-null JSON scalars.")
@@ -1121,20 +1395,7 @@ def _eventhouse_request(payload: object) -> tuple:
             )
         literals[name] = literal
 
-    client_request_id = f"KPC.rayfin_eventhouse_v1;{uuid.uuid4()}"
-    if "clientRequestId" in input_data:
-        client_request_id = input_data["clientRequestId"]
-        if (
-            not isinstance(client_request_id, str)
-            or _eventhouse_is_blank(client_request_id)
-            or len(client_request_id) > _EVENTHOUSE_MAXIMUM_REQUEST_ID_LENGTH
-            or not client_request_id.isascii()
-            or _eventhouse_has_control(client_request_id)
-        ):
-            raise _eventhouse_invalid_input(
-                "clientRequestId must be a nonblank ASCII string of at most 256 characters "
-                "without control characters."
-            )
+    client_request_id = _eventhouse_client_request_id(input_data)
 
     url = f"{endpoint}/v1/rest/{_EVENTHOUSE_ROUTES[operation]}"
     body = {

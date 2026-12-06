@@ -1422,3 +1422,383 @@ def test_unexpected_json_types_never_raise(app, monkeypatch, path, value):
         assert json.loads(b"".join(body))["error"]["code"]
     else:
         assert body == [b"{}"]
+
+
+# --- ad hoc queries on restricted datasets ---------------------------------------
+
+ADHOC = "executeAdhocQuery"
+PIPELINE_MARKER = "PIPELINE_TEXT_MARKER"
+SHAPED_QUERY = "StormEvents\n| where State == 'TEXAS'\n| project StartTime, State, EventType"
+ADHOC_OPTIONS = dict(
+    REQUEST_OPTIONS,
+    request_sandboxed_execution_disabled=True,
+    request_external_data_disabled=True,
+    request_external_table_disabled=True,
+    request_impersonation_disabled=True,
+    query_cursor_disabled=True,
+    servertimeout="00:00:30",
+    truncationmaxrecords=10000,
+    truncationmaxsize=16777216,
+)
+
+
+def _dataset_settings(datasets=DEFAULT, queries=DEFAULT):
+    settings = {
+        "queryServiceUri": ENDPOINT,
+        "database": DATABASE,
+        "datasets": {"storms": {"table": "StormEvents"}} if datasets is DEFAULT else datasets,
+    }
+    if queries is DEFAULT:
+        settings["queries"] = {"Q": _template()}
+    elif queries is not MISSING:
+        settings["queries"] = queries
+    return settings
+
+
+def _adhoc(text="| take 10", dataset_id="storms", **extra):
+    request_input = {"datasetId": dataset_id, "text": text}
+    request_input.update(extra)
+    return {"operation": ADHOC, "input": request_input}
+
+
+def _composed(base, pipeline):
+    return (
+        f"let Dataset = view() {{\n{base}\n}};\n"
+        f"restrict access to (Dataset);\nDataset\n{pipeline}"
+    )
+
+
+def test_adhoc_query_restricts_access_to_the_dataset_view(app, monkeypatch):
+    pipeline = "| where State == 'TEXAS'\n| summarize Events = count() by EventType"
+    _, _, session = _accept(app, monkeypatch, _adhoc(pipeline), settings=_dataset_settings())
+
+    assert session.captured_url == ENDPOINT + "/v1/rest/query"
+    assert session.captured_json["db"] == DATABASE
+    assert session.captured_json["csl"] == _composed("StormEvents", pipeline)
+    assert _properties(session) == {"Options": ADHOC_OPTIONS, "Parameters": {}}
+    assert session.captured_allow_redirects is False
+
+
+def test_adhoc_query_on_a_shaped_dataset_sends_the_saved_base_as_the_view(app, monkeypatch):
+    settings = _dataset_settings({"texas": {"query": SHAPED_QUERY}})
+    _, _, session = _accept(app, monkeypatch, _adhoc("| count", "texas"), settings=settings)
+    assert session.captured_json["csl"] == _composed(SHAPED_QUERY, "| count")
+
+
+def test_adhoc_base_comment_cannot_hide_the_end_of_the_view(app, monkeypatch):
+    settings = _dataset_settings({"storms": {"query": "StormEvents // every storm"}})
+    _, _, session = _accept(app, monkeypatch, _adhoc("| count"), settings=settings)
+    assert "StormEvents // every storm\n};\nrestrict access to (Dataset);\n" in (
+        session.captured_json["csl"]
+    )
+
+
+@pytest.mark.parametrize("table", ["StormEvents", "_t1", "['Storm Events']", "['a.b-c']"])
+def test_adhoc_table_dataset_accepts_one_table_name(app, monkeypatch, table):
+    settings = _dataset_settings({"storms": {"table": table}})
+    _, _, session = _accept(app, monkeypatch, _adhoc("| count"), settings=settings)
+    assert session.captured_json["csl"] == _composed(table, "| count")
+
+
+@pytest.mark.parametrize(("limits", "rows", "timeout"), [
+    ({}, 10000, "00:00:30"),
+    ({"maxRows": 1}, 1, "00:00:30"),
+    ({"maxRows": 100000, "timeoutSeconds": 180}, 100000, "00:03:00"),
+    ({"timeoutSeconds": 125}, 10000, "00:02:05"),
+    ({"timeoutSeconds": 1}, 10000, "00:00:01"),
+])
+def test_adhoc_limits_come_from_the_saved_dataset(app, monkeypatch, limits, rows, timeout):
+    settings = _dataset_settings({"storms": dict({"table": "StormEvents"}, **limits)})
+    _, _, session = _accept(app, monkeypatch, _adhoc(), settings=settings)
+    options = _properties(session)["Options"]
+    assert options["truncationmaxrecords"] == rows
+    assert options["servertimeout"] == timeout
+    assert options["truncationmaxsize"] == 16777216
+
+
+@pytest.mark.parametrize("queries", [MISSING, {}])
+def test_datasets_alone_are_a_policy(app, monkeypatch, queries):
+    settings = _dataset_settings(queries=queries)
+    _, _, session = _accept(app, monkeypatch, _adhoc(), settings=settings)
+    assert session.captured_json["csl"] == _composed("StormEvents", "| take 10")
+
+
+@pytest.mark.parametrize("payload", [_texas(), _adhoc()])
+def test_policy_without_queries_and_datasets_is_required(app, monkeypatch, payload):
+    settings = {"queryServiceUri": ENDPOINT, "database": DATABASE}
+    assert _code(app, monkeypatch, payload, settings=settings) == "QUERY_POLICY_REQUIRED"
+
+
+def test_saved_queries_do_not_change_when_datasets_exist(app, monkeypatch):
+    _, _, session = _accept(app, monkeypatch, _texas(), settings=_dataset_settings())
+    assert session.captured_json["csl"] == FILTER_TEXT
+    assert _properties(session) == {
+        "Options": REQUEST_OPTIONS, "Parameters": {"state": '"TEXAS"'},
+    }
+
+
+@pytest.mark.parametrize("extra", [
+    {"queryId": "Q"}, {"parameters": {}}, {"parameters": {"state": "TEXAS"}},
+    {"csl": "StormEvents"}, {"database": DATABASE}, {"queryServiceUri": ENDPOINT},
+    {"options": {}}, {"roles": ["authenticated"]}, {"maxRows": 5}, {"timeoutSeconds": 5},
+    {"table": "StormEvents"}, {"query": "StormEvents"},
+])
+def test_adhoc_input_accepts_only_the_dataset_and_the_text(app, monkeypatch, extra):
+    payload = _adhoc(**extra)
+    assert _reject(app, monkeypatch, payload, settings=_dataset_settings()) == (
+        "INVALID_QUERY_INPUT", "BadRequest"
+    )
+
+
+@pytest.mark.parametrize("extra", [{"datasetId": "storms"}, {"text": "| take 1"}])
+@pytest.mark.parametrize("operation", ["executeQuery", "executeCommand"])
+def test_saved_query_never_accepts_a_dataset_or_text(app, monkeypatch, operation, extra):
+    queries = {"Q": _template(operation, ".show tables" if operation == "executeCommand"
+                              else FILTER_TEXT, {} if operation == "executeCommand" else None)}
+    payload = _payload(None if operation == "executeCommand" else {"state": "TEXAS"},
+                       operation=operation, **extra)
+    assert _code(app, monkeypatch, payload, settings=_dataset_settings(queries=queries)) == (
+        "INVALID_QUERY_INPUT"
+    )
+
+
+def test_dataset_ids_and_query_ids_are_separate(app, monkeypatch):
+    settings = _dataset_settings()
+    assert _reject(app, monkeypatch, _adhoc(dataset_id="Q"), settings=settings) == (
+        "DATASET_NOT_ALLOWED", "BadRequest"
+    )
+    assert _reject(app, monkeypatch, _payload({"state": "TEXAS"}, "storms"),
+                   settings=settings) == ("QUERY_NOT_ALLOWED", "BadRequest")
+
+
+def test_template_cannot_use_the_adhoc_operation(app, monkeypatch):
+    settings = _dataset_settings(queries={"Q": _template(ADHOC)})
+    assert _code(app, monkeypatch, _adhoc(), settings=settings) == "INVALID_QUERY_POLICY"
+
+
+def test_adhoc_requires_a_saved_dataset(app, monkeypatch):
+    assert _reject(app, monkeypatch, _adhoc()) == ("DATASET_NOT_ALLOWED", "BadRequest")
+    assert _reject(app, monkeypatch, _adhoc(dataset_id="other"),
+                   settings=_dataset_settings()) == ("DATASET_NOT_ALLOWED", "BadRequest")
+
+
+@pytest.mark.parametrize("dataset_id", [
+    MISSING, None, "", " ", "1storms", "storms-1", "storm s", "storms.", "['storms']",
+    1, True, ["storms"], {"id": "storms"}, "s" * 129,
+])
+def test_adhoc_dataset_id_must_be_a_simple_identifier(app, monkeypatch, dataset_id):
+    payload = _adhoc(dataset_id=dataset_id)
+    if dataset_id is MISSING:
+        del payload["input"]["datasetId"]
+    assert _code(app, monkeypatch, payload, settings=_dataset_settings()) == (
+        "INVALID_QUERY_INPUT"
+    )
+
+
+@pytest.mark.parametrize("text", [
+    MISSING, None, "", "   ", "\n\t", 1, True, ["| take 1"], {"text": "| take 1"},
+    "take 10", "StormEvents | take 1", "Dataset | take 1", ". show tables",
+    "// note\n| take 1", "set notruncation", "let x = 1",
+    "| take 1; StormEvents", "| take 1;", ";| take 1", "| take 1\n;\nset notruncation",
+    "| where EventType == ';'", "| take 1 // ;",
+    "| take 1 /* note */", "| take 1 /*",
+    "| extend a = 1\0",
+    "| union (stored_query_result('saved'))",
+    "| union (externaldata(a:string)[h@'https://example.invalid/x.csv'])",
+    "| extend p = current_principal()",
+    "| extend p = current_principal_details()",
+    "| where current_principal_is_member_of('aadgroup=g@contoso.com')",
+    "| extend e = current_cluster_endpoint()",
+    "| extend d = current_database()",
+    "| extend n = current_node_id()",
+    "| extend p = Current_Principal(), s = STORED_QUERY_RESULT('saved')",
+    "| extend p = ['current_principal']()",
+    "| evaluate http_request('https://example.invalid/')",
+    "| evaluate python(typeof(*), 'result = df')",
+    "| evaluate execute_query('x', 'StormEvents')",
+    "| evaluate infer_storage_schema(dynamic({}))",
+    "| EVALUATE sql_request('x', 'select 1')",
+    "| evaluate pivot_other(EventType)",
+    "| evaluate hint.distribution = per_node autocluster()",
+    "| evaluate // note\n pivot(EventType)",
+    "| evaluate\u00a0pivot(EventType)",
+    "| evaluate",
+    "| take 1 | evaluate pivot(EventType) | evaluate http_request('https://example.invalid/')",
+    "| where EventType has 'evaluate this'",
+    "| take 1" + " " * 65536,
+])
+def test_adhoc_text_must_be_one_pipeline(app, monkeypatch, text):
+    payload = _adhoc(text)
+    if text is MISSING:
+        del payload["input"]["text"]
+    assert _reject(app, monkeypatch, payload, settings=_dataset_settings()) == (
+        "INVALID_QUERY_INPUT", "BadRequest"
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "| take 10",
+    "|take 10",
+    "\n  | take 10",
+    "\ufeff| take 10",
+    "\t| take 10\r\n| count",
+    "| where EventType == 'a|b' // one type\n| take 5",
+    "| join kind=inner (Dataset | summarize by EventType) on EventType",
+    "| extend principal = 1, current_principal_name = State",
+    "| extend current_state = State, current_database_name = 'x', externaldata_rows = 1",
+    "| extend note = 'restrict access to (*)'",
+    "| evaluate pivot(EventType)",
+    "| evaluate  bag_unpack (Details)",
+    "| evaluate\n\tdiffpatterns_text(EventType, State == 'TEXAS')",
+    "| evaluate autocluster() | evaluate basket()",
+    "| extend evaluated = 1, re_evaluate = 2, evaluate_count = 3",
+    "| take 1" + " " * 65528,
+])
+def test_adhoc_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, text):
+    _, _, session = _accept(app, monkeypatch, _adhoc(text), settings=_dataset_settings())
+    assert session.captured_json["csl"] == _composed("StormEvents", text)
+
+
+@pytest.mark.parametrize("text", [
+    f"| take 1; {PIPELINE_MARKER}",
+    f"{PIPELINE_MARKER} | take 1",
+    f"| extend a = current_principal(), b = '{PIPELINE_MARKER}'",
+])
+def test_adhoc_rejection_does_not_echo_the_text(app, monkeypatch, text):
+    document = _rejected(app, monkeypatch, _adhoc(text), settings=_dataset_settings())
+    assert PIPELINE_MARKER not in json.dumps(document)
+
+
+@pytest.mark.parametrize(("roles", "caller", "allowed"), [
+    (MISSING, MISSING, True),
+    (MISSING, _caller(), True),
+    (MISSING, _caller(["analyst"]), True),
+    (MISSING, _caller(authenticated=False), False),
+    (MISSING, _caller(["anonymous"]), False),
+    (["analyst"], _caller(), False),
+    (["analyst"], MISSING, False),
+    (["analyst"], _caller(["analyst"]), True),
+    (["analyst"], _caller(["Analyst"]), False),
+    (["analyst", "authenticated"], _caller(), True),
+])
+def test_adhoc_dataset_roles(app, monkeypatch, roles, caller, allowed):
+    dataset = {"table": "StormEvents"}
+    if roles is not MISSING:
+        dataset["roles"] = roles
+    settings = _dataset_settings({"storms": dataset})
+    if allowed:
+        _accept(app, monkeypatch, _adhoc(), settings=settings, caller=caller)
+    else:
+        assert _reject(app, monkeypatch, _adhoc(), settings=settings, caller=caller) == (
+            "QUERY_ROLE_NOT_ALLOWED", "BadRequest"
+        )
+
+
+def test_adhoc_role_message_names_the_dataset_not_a_template(app, monkeypatch):
+    settings = _dataset_settings({"storms": {"table": "StormEvents", "roles": ["analyst"]}})
+    message = _message(app, monkeypatch, _adhoc(), settings=settings)
+    assert "dataset" in message and "template" not in message
+
+
+def test_adhoc_item_id_must_match_the_saved_database(app, monkeypatch):
+    settings = _dataset_settings()
+    assert _code(app, monkeypatch, _adhoc(itemId="0" * 8 + "-0000-0000-0000-" + "0" * 12),
+                 settings=settings) == "INVALID_CONNECTOR_TARGET"
+    _accept(app, monkeypatch, _adhoc(itemId=DATABASE.upper(), workspaceId="w", baasItemId="b"),
+            settings=settings)
+
+
+def test_adhoc_client_request_id(app, monkeypatch):
+    settings = _dataset_settings()
+    _, _, session = _accept(app, monkeypatch, _adhoc(clientRequestId="KPC.app;1234"),
+                            settings=settings)
+    assert session.captured_headers["x-ms-client-request-id"] == "KPC.app;1234"
+
+    _, _, session = _accept(app, monkeypatch, _adhoc(), settings=settings)
+    assert session.captured_headers["x-ms-client-request-id"].startswith(
+        "KPC.rayfin_eventhouse_v1;"
+    )
+
+    assert _code(app, monkeypatch, _adhoc(clientRequestId="é"), settings=settings) == (
+        "INVALID_QUERY_INPUT"
+    )
+
+
+def test_adhoc_binding_must_name_the_adhoc_operation(app, monkeypatch):
+    settings = _dataset_settings()
+    _accept(app, monkeypatch, _adhoc(), settings=settings, binding=_binding(_adhoc()))
+    assert _code(app, monkeypatch, _adhoc(), settings=settings,
+                 binding=_binding(_texas())) == "INVALID_QUERY_POLICY"
+
+
+@pytest.mark.parametrize("datasets", [
+    {}, [], "storms", None, 1, True,
+    {"1storms": {"table": "StormEvents"}},
+    {"storm s": {"table": "StormEvents"}},
+    {"s" * 129: {"table": "StormEvents"}},
+    {"storms": "StormEvents"},
+    {"storms": None},
+    {"storms": ["StormEvents"]},
+    {"storms": {}},
+    {"storms": {"roles": ["authenticated"]}},
+    {"storms": {"table": "StormEvents", "query": "StormEvents"}},
+    {"storms": {"table": "StormEvents", "text": "| take 1"}},
+    {"storms": {"table": "StormEvents", "operation": ADHOC}},
+    {"storms": {"table": "StormEvents", "parameters": {}}},
+    {"storms": {"table": ""}},
+    {"storms": {"table": " StormEvents"}},
+    {"storms": {"table": "StormEvents | take 1"}},
+    {"storms": {"table": "StormEvents;"}},
+    {"storms": {"table": "database('other').StormEvents"}},
+    {"storms": {"table": "cluster('help').database('Samples').StormEvents"}},
+    {"storms": {"table": "['Storm']Events"}},
+    {"storms": {"table": "['Storm'] } ; restrict access to (*) ; let x = view() { ['T']"}},
+    {"storms": {"table": "*"}},
+    {"storms": {"table": 1}},
+    {"storms": {"table": None}},
+    {"storms": {"table": ["StormEvents"]}},
+    {"storms": {"query": ""}},
+    {"storms": {"query": "   "}},
+    {"storms": {"query": 1}},
+    {"storms": {"query": None}},
+    {"storms": {"query": ".show tables"}},
+    {"storms": {"query": "// only a comment"}},
+    {"storms": {"query": "StormEvents; StormEvents"}},
+    {"storms": {"query": "StormEvents } ; restrict access to (*) ; let x = view() { T"}},
+    {"storms": {"query": "set notruncation; StormEvents"}},
+    {"storms": {"query": "StormEvents /* note */"}},
+    {"storms": {"query": "StormEvents\0"}},
+    {"storms": {"query": "StormEvents" + " " * 65536}},
+    {"storms": {"table": "StormEvents", "roles": []}},
+    {"storms": {"table": "StormEvents", "roles": "authenticated"}},
+    {"storms": {"table": "StormEvents", "roles": ["analyst", "analyst"]}},
+    {"storms": {"table": "StormEvents", "roles": [" analyst"]}},
+    {"storms": {"table": "StormEvents", "roles": [1]}},
+    {"storms": {"table": "StormEvents", "maxRows": 0}},
+    {"storms": {"table": "StormEvents", "maxRows": -1}},
+    {"storms": {"table": "StormEvents", "maxRows": 100001}},
+    {"storms": {"table": "StormEvents", "maxRows": True}},
+    {"storms": {"table": "StormEvents", "maxRows": 10.0}},
+    {"storms": {"table": "StormEvents", "maxRows": "10"}},
+    {"storms": {"table": "StormEvents", "maxRows": None}},
+    {"storms": {"table": "StormEvents", "timeoutSeconds": 0}},
+    {"storms": {"table": "StormEvents", "timeoutSeconds": 181}},
+    {"storms": {"table": "StormEvents", "timeoutSeconds": True}},
+    {"storms": {"table": "StormEvents", "timeoutSeconds": 30.5}},
+    {"storms": {"table": "StormEvents", "timeoutSeconds": "30"}},
+])
+@pytest.mark.parametrize("payload", [_texas(), _adhoc()])
+def test_invalid_datasets_fail_every_operation(app, monkeypatch, datasets, payload):
+    settings = _dataset_settings(datasets)
+    assert _reject(app, monkeypatch, payload, settings=settings) == (
+        "INVALID_QUERY_POLICY", "BadRequest"
+    )
+
+
+def test_dataset_count_limit(app, monkeypatch):
+    datasets = {f"d{index}": {"table": "StormEvents"} for index in range(256)}
+    _accept(app, monkeypatch, _adhoc(dataset_id="d255"), settings=_dataset_settings(datasets))
+
+    datasets["d256"] = {"table": "StormEvents"}
+    assert _code(app, monkeypatch, _adhoc(dataset_id="d255"),
+                 settings=_dataset_settings(datasets)) == "INVALID_QUERY_POLICY"
