@@ -572,8 +572,8 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 #   additionalPayload: the connector settings saved by the app builder
 #       {"queryServiceUri": ..., "database": <KQL database item ID>,
 #        "queries": {queryId: {"operation", "text", "parameters", "roles"}},
-#        "datasets": {datasetId: {"table" | "query", "roles", "maxRows",
-#                                 "timeoutSeconds"}}}
+#        "datasets": {datasetId: {"table" | "query" | "tables" | "wholeDatabase",
+#                                 "roles", "maxRows", "timeoutSeconds"}}}
 #   binding (optional): the invocation the host authorized, e.g. {"function", "operation", ...}
 #   callerContext (optional): the caller {"isAuthenticated": bool, "roles": [...]}.
 #       Without it, the caller counts as signed in with no custom roles. The
@@ -585,14 +585,18 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 # parameters, so a value can never change the query.
 #
 # executeAdhocQuery is the one operation that accepts caller text. The caller
-# names one saved dataset and supplies a pipeline that continues from it. The
-# adapter sends the saved base as a view, a restrict access statement for that
-# view only, and then the pipeline. Three layers keep the pipeline inside the
-# dataset:
+# names one saved dataset and supplies text for it. A dataset is one of:
+#   - a base (table or query): the text is a pipeline that continues from it.
+#     The adapter sends the base as a view, a restrict access statement for
+#     that view only, and then the pipeline;
+#   - a scope (tables or wholeDatabase): the text is a complete query. The
+#     adapter sends a restrict access statement for the listed tables, or for
+#     the bound database, and then the query.
+# Three layers keep the text inside the dataset:
 #   - restrict access hides every other table, function, view and database;
 #   - the request options stop external data, callouts, impersonation, sandbox
 #     code, remote entities and cursors, which restrict access does not hide;
-#   - the adapter accepts one pipeline only (a ';' can start a set statement
+#   - the adapter accepts one expression only (a ';' can start a set statement
 #     that removes a limit), with listed plugins and without the functions that
 #     read outside the dataset.
 # A saved query never accepts caller text, and a dataset is never reachable
@@ -629,8 +633,12 @@ _EVENTHOUSE_ADHOC_OPERATION = "executeAdhocQuery"
 _EVENTHOUSE_ADHOC_INPUT_FIELDS = frozenset({
     "datasetId", "text", "clientRequestId", "workspaceId", "itemId", "baasItemId",
 })
-_EVENTHOUSE_DATASET_FIELDS = frozenset({"table", "query", "roles", "maxRows", "timeoutSeconds"})
+_EVENTHOUSE_DATASET_KINDS = ("table", "query", "tables", "wholeDatabase")
+_EVENTHOUSE_DATASET_FIELDS = frozenset(_EVENTHOUSE_DATASET_KINDS) | {
+    "roles", "maxRows", "timeoutSeconds",
+}
 _EVENTHOUSE_MAXIMUM_DATASETS = 256
+_EVENTHOUSE_MAXIMUM_DATASET_TABLES = 256
 _EVENTHOUSE_ADHOC_DEFAULT_ROWS = 10000
 _EVENTHOUSE_ADHOC_MAXIMUM_ROWS = 100000
 _EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS = 30
@@ -900,11 +908,11 @@ def _eventhouse_validate_dataset(dataset_id: str, dataset: object) -> None:
     if (
         not isinstance(dataset, dict)
         or not set(dataset) <= _EVENTHOUSE_DATASET_FIELDS
-        or ("table" in dataset) == ("query" in dataset)
+        or sum(kind in dataset for kind in _EVENTHOUSE_DATASET_KINDS) != 1
     ):
         raise _eventhouse_invalid_policy(
-            f"Dataset '{dataset_id}': a dataset requires exactly one of table or query, and "
-            "accepts only roles, maxRows, and timeoutSeconds besides."
+            f"Dataset '{dataset_id}': a dataset requires exactly one of table, query, tables, "
+            "or wholeDatabase, and accepts only roles, maxRows, and timeoutSeconds besides."
         )
 
     if "table" in dataset:
@@ -913,6 +921,27 @@ def _eventhouse_validate_dataset(dataset_id: str, dataset: object) -> None:
             raise _eventhouse_invalid_policy(
                 f"Dataset '{dataset_id}': table must be one table name of the bound database, "
                 "as an identifier or in the form ['name']."
+            )
+    elif "tables" in dataset:
+        tables = dataset["tables"]
+        if (
+            not isinstance(tables, list)
+            or not 0 < len(tables) <= _EVENTHOUSE_MAXIMUM_DATASET_TABLES
+            or any(
+                not isinstance(table, str)
+                or _EVENTHOUSE_TABLE_PATTERN.fullmatch(table) is None
+                for table in tables
+            )
+            or len(set(tables)) != len(tables)
+        ):
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': tables must be 1 to 256 distinct table names of the "
+                "bound database, each as an identifier or in the form ['name']."
+            )
+    elif "wholeDatabase" in dataset:
+        if dataset["wholeDatabase"] is not True:
+            raise _eventhouse_invalid_policy(
+                f"Dataset '{dataset_id}': wholeDatabase accepts only true."
             )
     else:
         query = dataset["query"]
@@ -1205,7 +1234,7 @@ def _eventhouse_client_request_id(input_data: dict) -> str:
     return client_request_id
 
 
-def _eventhouse_adhoc_pipeline(text: object) -> str:
+def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
     if (
         not isinstance(text, str)
         or _eventhouse_is_blank(text)
@@ -1216,15 +1245,21 @@ def _eventhouse_adhoc_pipeline(text: object) -> str:
         raise _eventhouse_invalid_input(
             "text must be a nonblank string of at most 65536 characters without NUL."
         )
-    if not text.lstrip("".join(_EVENTHOUSE_LEADING_SPACE)).startswith("|"):
+    starts_with_pipe = text.lstrip("".join(_EVENTHOUSE_LEADING_SPACE)).startswith("|")
+    if continuation and not starts_with_pipe:
         raise _eventhouse_invalid_input(
             "text must continue the dataset: start it with the '|' of the first operator."
         )
-    # A ';' ends the dataset pipeline and starts a statement. Statements can
-    # change request limits (set notruncation), which Kusto does not refuse.
+    if not continuation and (starts_with_pipe or not _eventhouse_is_query_text(text)):
+        raise _eventhouse_invalid_input(
+            "text must be a complete query on the tables of the dataset: start it with a "
+            "table name, not with '|' or a management command."
+        )
+    # A ';' ends the expression and starts a statement. Statements can change
+    # request limits (set notruncation), which Kusto does not refuse.
     if ";" in text or "/*" in text:
         raise _eventhouse_invalid_input(
-            "text must be one pipeline: the ';' separator and /* comments are not accepted."
+            "text must be one expression: the ';' separator and /* comments are not accepted."
         )
     if _EVENTHOUSE_ADHOC_DENIED_PATTERN.search(text):
         raise _eventhouse_invalid_input(
@@ -1255,22 +1290,34 @@ def _eventhouse_adhoc_request(endpoint: str, database: str, datasets: dict, inpu
         is_authenticated, caller_roles,
         dataset.get("roles", [_EVENTHOUSE_AUTHENTICATED_ROLE]), "dataset",
     )
-    pipeline = _eventhouse_adhoc_pipeline(input_data.get("text"))
-    client_request_id = _eventhouse_client_request_id(input_data)
-
-    # The base is on its own lines, so a // comment at its end cannot hide the
-    # closing brace. The view can read the tables of its base; after the
-    # restrict statement the pipeline can read only the view.
-    view = _EVENTHOUSE_ADHOC_VIEW
-    base = dataset["table"] if "table" in dataset else dataset["query"]
-    timeout = dataset.get("timeoutSeconds", _EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS)
-    body = {
-        "db": database,
-        "csl": (
+    if "table" in dataset or "query" in dataset:
+        # The base is on its own lines, so a // comment at its end cannot hide
+        # the closing brace. The view can read the tables of its base; after the
+        # restrict statement the pipeline can read only the view.
+        view = _EVENTHOUSE_ADHOC_VIEW
+        base = dataset["table"] if "table" in dataset else dataset["query"]
+        pipeline = _eventhouse_adhoc_text(input_data.get("text"), continuation=True)
+        csl = (
             f"let {view} = view() {{\n{base}\n}};\n"
             f"restrict access to ({view});\n"
             f"{view}\n{pipeline}"
-        ),
+        )
+    else:
+        # A scope has no base. The restrict statement names what the query can
+        # read: the listed tables, or the tables, views and functions of the
+        # bound database.
+        scope = (
+            ", ".join(f"database().{table}" for table in dataset["tables"])
+            if "tables" in dataset else "database().*"
+        )
+        query = _eventhouse_adhoc_text(input_data.get("text"), continuation=False)
+        csl = f"restrict access to ({scope});\n{query}"
+    client_request_id = _eventhouse_client_request_id(input_data)
+
+    timeout = dataset.get("timeoutSeconds", _EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS)
+    body = {
+        "db": database,
+        "csl": csl,
         "properties": json.dumps({
             "Options": {
                 "request_readonly": True,

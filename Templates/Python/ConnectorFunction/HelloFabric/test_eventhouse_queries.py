@@ -1802,3 +1802,114 @@ def test_dataset_count_limit(app, monkeypatch):
     datasets["d256"] = {"table": "StormEvents"}
     assert _code(app, monkeypatch, _adhoc(dataset_id="d255"),
                  settings=_dataset_settings(datasets)) == "INVALID_QUERY_POLICY"
+
+
+# --- ad hoc queries on scope datasets ----------------------------------------------
+
+SCOPES = {
+    "floods": {"tables": ["StormEvents", "['Population Data']"]},
+    "everything": {"wholeDatabase": True},
+}
+SCOPE_STATEMENTS = {
+    "floods": "restrict access to (database().StormEvents, database().['Population Data']);\n",
+    "everything": "restrict access to (database().*);\n",
+}
+
+
+@pytest.mark.parametrize("dataset_id", ["floods", "everything"])
+def test_scope_dataset_restricts_a_complete_query(app, monkeypatch, dataset_id):
+    query = "StormEvents\n| summarize Events = count() by State\n| top 3 by Events"
+    _, _, session = _accept(app, monkeypatch, _adhoc(query, dataset_id),
+                            settings=_dataset_settings(SCOPES))
+
+    assert session.captured_url == ENDPOINT + "/v1/rest/query"
+    assert session.captured_json["csl"] == SCOPE_STATEMENTS[dataset_id] + query
+    assert _properties(session) == {"Options": ADHOC_OPTIONS, "Parameters": {}}
+
+
+@pytest.mark.parametrize("text", [
+    "StormEvents | count",
+    "  \n\tStormEvents | take 1",
+    "// note\nStormEvents | take 1",
+    "['Population Data'] | take 1",
+    "StormEvents | join kind=inner (['Population Data']) on State | count",
+    "union StormEvents, ['Population Data'] | count",
+    "print now()",
+    "StormEvents | evaluate pivot(EventType)",
+])
+def test_scope_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, text):
+    _, _, session = _accept(app, monkeypatch, _adhoc(text, "floods"),
+                            settings=_dataset_settings(SCOPES))
+    assert session.captured_json["csl"] == SCOPE_STATEMENTS["floods"] + text
+
+
+@pytest.mark.parametrize("text", [
+    MISSING, None, "", "  ", 1, ["StormEvents"],
+    "| take 1", "\n | take 1", "\ufeff| count",
+    ".show tables", "  .show database schema", "// note\n.show tables", "// only a comment",
+    "StormEvents; PopulationData", "set notruncation; StormEvents", "StormEvents /* note */",
+    "StormEvents\0",
+    "stored_query_result('saved')",
+    "StormEvents | union (externaldata(a:string)[h@'https://example.invalid/x.csv'])",
+    "print current_principal()",
+    "StormEvents | evaluate http_request('https://example.invalid/')",
+    "StormEvents" + " " * 65536,
+])
+@pytest.mark.parametrize("dataset_id", ["floods", "everything"])
+def test_scope_text_must_be_one_complete_query(app, monkeypatch, dataset_id, text):
+    payload = _adhoc(text, dataset_id)
+    if text is MISSING:
+        del payload["input"]["text"]
+    assert _reject(app, monkeypatch, payload, settings=_dataset_settings(SCOPES)) == (
+        "INVALID_QUERY_INPUT", "BadRequest"
+    )
+
+
+def test_scope_dataset_roles_and_limits(app, monkeypatch):
+    settings = _dataset_settings({"everything": {
+        "wholeDatabase": True, "roles": ["analyst"], "maxRows": 7, "timeoutSeconds": 90,
+    }})
+    payload = _adhoc("StormEvents | take 10", "everything")
+    assert _code(app, monkeypatch, payload, settings=settings) == "QUERY_ROLE_NOT_ALLOWED"
+
+    _, _, session = _accept(app, monkeypatch, payload, settings=settings,
+                            caller=_caller(["analyst"]))
+    options = _properties(session)["Options"]
+    assert (options["truncationmaxrecords"], options["servertimeout"]) == (7, "00:01:30")
+
+
+@pytest.mark.parametrize("dataset", [
+    {"tables": []},
+    {"tables": "StormEvents"},
+    {"tables": None},
+    {"tables": {"StormEvents": True}},
+    {"tables": ["StormEvents", "StormEvents"]},
+    {"tables": ["Storm Events"]},
+    {"tables": ["StormEvents", 1]},
+    {"tables": ["database('other').StormEvents"]},
+    {"tables": ["StormEvents); restrict access to (*"]},
+    {"tables": ["*"]},
+    {"tables": ["Storm*"]},
+    {"tables": [f"T{index}" for index in range(257)]},
+    {"wholeDatabase": False},
+    {"wholeDatabase": "true"},
+    {"wholeDatabase": 1},
+    {"wholeDatabase": None},
+    {"wholeDatabase": True, "table": "StormEvents"},
+    {"wholeDatabase": True, "tables": ["StormEvents"]},
+    {"tables": ["StormEvents"], "query": "StormEvents"},
+    {"tables": ["StormEvents"], "table": "StormEvents"},
+])
+def test_invalid_scope_datasets_fail_the_policy(app, monkeypatch, dataset):
+    settings = _dataset_settings({"scope": dataset})
+    assert _reject(app, monkeypatch, _adhoc("StormEvents | count", "scope"),
+                   settings=settings) == ("INVALID_QUERY_POLICY", "BadRequest")
+
+
+def test_scope_table_count_limit(app, monkeypatch):
+    tables = [f"T{index}" for index in range(256)]
+    _, _, session = _accept(app, monkeypatch, _adhoc("T0 | count", "scope"),
+                            settings=_dataset_settings({"scope": {"tables": tables}}))
+    assert session.captured_json["csl"].startswith(
+        "restrict access to (database().T0, database().T1, "
+    )
