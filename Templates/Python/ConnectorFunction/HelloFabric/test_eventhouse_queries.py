@@ -1754,6 +1754,94 @@ def test_adhoc_name_check_time_grows_with_the_text_length(app):
 
 
 @pytest.mark.parametrize("text", [
+    "let x = 5;\n| where DeathsDirect > x",
+    "let x = 5; let y = 'Hail';| where DeathsDirect > x and EventType == y",
+    "  let top3 = Dataset | summarize c = count() by EventType | top 3 by c;\n"
+    "| join kind=inner (top3) on EventType",
+    "let f = (s:string) { strcat('type: ', s) };\r\n\tlet\tn = 1;\n| extend r = f(EventType)",
+    "let v = view() { Dataset | where DeathsDirect > 0 };\n| union (v)",
+    "let\nx\n=\n5\n;\n\n| take x",
+    # Each part starts with let, so the ';' in this string is accepted.
+    "let s = '; let t = ';\n| extend note = s",
+])
+def test_adhoc_let_statements_go_after_the_restriction(app, monkeypatch, text):
+    _, _, session = _accept(app, monkeypatch, _adhoc(text), settings=_dataset_settings())
+    cut = text.rindex(";") + 1
+    assert session.captured_json["csl"] == (
+        "let Dataset = view() {\nStormEvents\n};\nrestrict access to (Dataset);\n"
+        f"{text[:cut]}\nDataset\n{text[cut:]}"
+    )
+
+
+@pytest.mark.parametrize("text", [
+    # A statement that is not a let statement.
+    "let x = 5; set notruncation;\n| take 1",
+    "set notruncation; let x = 5;\n| take 1",
+    "let x = 5;set notruncation;| take 1",
+    "declare query_parameters(x:int = 1);\n| take 1",
+    "alias database d = cluster('c').database('d');\n| take 1",
+    "restrict access to (*);\n| take 1",
+    "let x = 5;\nrestrict access to (*);\n| take 1",
+    # Only spaces, tabs and line ends before let, and one of them after it.
+    "let x = 5;\u00a0let y = 1;\n| take 1",
+    "let x = 5;\u2028let y = 1;\n| take 1",
+    "let x = 5;\ufefflet y = 1;\n| take 1",
+    "let x = 5; // note\nlet y = 1;\n| take 1",
+    "// note\nlet x = 5;\n| take 1",
+    "let\u00a0x = 5;\n| take 1",
+    "LET x = 5;\n| take 1",
+    "letx = 5;\n| take 1",
+    "let;\n| take 1",
+    # The word let is also a name for Kusto: "let | take 5" is a query. A part
+    # must be 'let <name> =', with a plain name.
+    "let let = Dataset; let | take 5;\n| take 3",
+    "let x = 5; let | take 5;\n| take 3",
+    "let x = 5; let\n| take 5;\n| take 3",
+    "let x = 5; let;\n| take 3",
+    "let x;\n| take 1",
+    "let x == 5;\n| take 1",
+    "let (x) = 5;\n| take 1",
+    "let ['x'] = 5;\n| take 1",
+    "let x // note\n= 5;\n| take 1",
+    "let x\u00a0= 5;\n| take 1",
+    "let 1x = 5;\n| take 1",
+    # "let datascope = hotcache" is a table "let" with a data scope clause.
+    "let datascope = hotcache | take 5;\n| take 3",
+    "let x = 5; let datascope=all;\n| take 3",
+    # A ';' in a string, in a comment, in a function body, or after the expression.
+    "let s = 'a;b';\n| take 1",
+    "let x = 5 // a; b\n;\n| take 1",
+    "let f = () { let a = 1; a };\n| take 1",
+    "let x = 5;\n| take 1;",
+    # The expression after the statements must continue the dataset.
+    "let x = 5;",
+    "let x = 5;\n",
+    "let x = 5;\nDataset | take 1",
+    "let x = 5; /* note */\n| take 1",
+    # The other rules apply to the statements too.
+    "let p = current_principal();\n| take 1",
+    "let f = () { ['strlen']('a') };\n| take 1",
+    "let a__b = 1;\n| take 1",
+    "let t = Dataset | evaluate http_request('https://example.invalid/');\n| take 1",
+])
+def test_adhoc_statements_must_be_let_statements(app, monkeypatch, text):
+    assert _reject(app, monkeypatch, _adhoc(text), settings=_dataset_settings()) == (
+        "INVALID_QUERY_INPUT", "BadRequest"
+    )
+
+
+def test_adhoc_statement_check_time_grows_with_the_text_length(app):
+    texts = [(pattern * 65536)[:65530] + "| take 1" for pattern in (";", "let x;", "let x = 1;\n", " ;")]
+    started = time.perf_counter()
+    for text in texts:
+        try:
+            app._eventhouse_adhoc_text(text, True)
+        except app._EventhouseError:
+            pass
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("text", [
     f"| take 1; {PIPELINE_MARKER}",
     f"{PIPELINE_MARKER} | take 1",
     f"| extend a = current_principal(), b = '{PIPELINE_MARKER}'",
@@ -1930,6 +2018,9 @@ def test_scope_dataset_restricts_a_complete_query(app, monkeypatch, dataset_id):
     "union StormEvents, ['Population Data'] | count",
     "print now()",
     "StormEvents | evaluate pivot(EventType)",
+    "let x = 5;\nStormEvents\n| where DeathsDirect > x\n| count",
+    "let events = StormEvents | take 5; let n = toscalar(events | count);\nprint n",
+    "let x = 5;\n// note\nStormEvents | take x",
 ])
 def test_scope_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, text):
     _, _, session = _accept(app, monkeypatch, _adhoc(text, "floods"),
@@ -1942,6 +2033,12 @@ def test_scope_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, te
     "| take 1", "\n | take 1", "\ufeff| count",
     ".show tables", "  .show database schema", "// note\n.show tables", "// only a comment",
     "StormEvents; PopulationData", "set notruncation; StormEvents", "StormEvents /* note */",
+    "let x = 5;\n| take 1", "let x = 5;\n.show tables", "let x = 5; set notruncation;\nStormEvents",
+    "let x = 5;\nStormEvents;", "let x = 5;",
+    "let let = StormEvents; let | project EventType; set notruncation",
+    "let x = StormEvents; let | project EventType; set notruncation",
+    "let x = 5; StormEvents | take 1; set notruncation",
+    "let datascope = hotcache | project EventType; set notruncation",
     "StormEvents\0",
     "stored_query_result('saved')",
     "StormEvents | union (externaldata(a:string)[h@'https://example.invalid/x.csv'])",

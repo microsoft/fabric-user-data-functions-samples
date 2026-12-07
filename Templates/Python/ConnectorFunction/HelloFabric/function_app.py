@@ -673,6 +673,19 @@ _EVENTHOUSE_ADHOC_GUID_PATTERN = re.compile(
 # A // comment ends at a line feed. These are the other characters that can end it.
 _EVENTHOUSE_ADHOC_LINE_ENDS = frozenset("\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 _EVENTHOUSE_ADHOC_QUOTES = frozenset("'\"`~")
+# A statement before the expression must be a let statement: the word let, a
+# plain name, and one '='. The word let alone is not sufficient, because Kusto
+# also reads it as a name: "let | take 5" is a query on a name "let", and the
+# part after it can then be a set statement, which Kusto applies also after the
+# query. The name cannot be let, and it cannot be datascope: Kusto reads
+# "let datascope = hotcache" as a table "let" with a data scope clause. Only
+# spaces, tabs and line ends can come before the word and between the three
+# items, so that Kusto reads the same three tokens. A comment or other white
+# space is refused, because Kusto can end them in a different place.
+_EVENTHOUSE_ADHOC_LET_PATTERN = re.compile(
+    r"[ \t\r\n]*let[ \t\r\n]+(?!(?:let|datascope)[ \t\r\n=])"
+    r"[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]*=(?!=)"
+)
 # Plugins that compute on their input only. A plugin that calls a service, reads
 # storage, runs code or runs another query is not in this list.
 _EVENTHOUSE_ADHOC_PLUGINS = (
@@ -1293,7 +1306,8 @@ def _eventhouse_calls_bracketed_name(text: str) -> bool:
     return False
 
 
-def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
+def _eventhouse_adhoc_text(text: object, continuation: bool) -> tuple:
+    # Returns the let statements, each with its ';', and the expression after them.
     if (
         not isinstance(text, str)
         or _eventhouse_is_blank(text)
@@ -1304,22 +1318,34 @@ def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
         raise _eventhouse_invalid_input(
             "text must be a nonblank string of at most 65536 characters without NUL."
         )
-    starts_with_pipe = text.lstrip("".join(_EVENTHOUSE_LEADING_SPACE)).startswith("|")
+    # A ';' ends a statement. A statement can change request limits (set
+    # notruncation), which Kusto does not refuse, so only let statements are
+    # accepted before the expression. The text is cut at each ';', also at one
+    # in a string or a comment: Kusto ends a statement only at a ';', thus each
+    # statement of Kusto starts where one of these parts starts. Each part
+    # before the last must be 'let <name> =', which only a let statement is.
+    *statements, expression = text.split(";")
+    if any(
+        _EVENTHOUSE_ADHOC_LET_PATTERN.match(statement) is None for statement in statements
+    ):
+        raise _eventhouse_invalid_input(
+            "text must be let statements and one expression: each part that ends with ';' "
+            "must have the form 'let <name> = ...', with a plain name and no comment before "
+            "it. A ';' in a string, in a comment, or after the expression is not accepted."
+        )
+    starts_with_pipe = expression.lstrip("".join(_EVENTHOUSE_LEADING_SPACE)).startswith("|")
     if continuation and not starts_with_pipe:
         raise _eventhouse_invalid_input(
-            "text must continue the dataset: start it with the '|' of the first operator."
+            "text must continue the dataset: after the let statements, start the expression "
+            "with the '|' of the first operator."
         )
-    if not continuation and (starts_with_pipe or not _eventhouse_is_query_text(text)):
+    if not continuation and (starts_with_pipe or not _eventhouse_is_query_text(expression)):
         raise _eventhouse_invalid_input(
-            "text must be a complete query on the tables of the dataset: start it with a "
-            "table name, not with '|' or a management command."
+            "text must be a complete query on the tables of the dataset: after the let "
+            "statements, start it with a table name, not with '|' or a management command."
         )
-    # A ';' ends the expression and starts a statement. Statements can change
-    # request limits (set notruncation), which Kusto does not refuse.
-    if ";" in text or "/*" in text:
-        raise _eventhouse_invalid_input(
-            "text must be one expression: the ';' separator and /* comments are not accepted."
-        )
+    if "/*" in text:
+        raise _eventhouse_invalid_input("text must not use /* comments: KQL has only // comments.")
     if _EVENTHOUSE_ADHOC_DENIED_PATTERN.search(text):
         raise _eventhouse_invalid_input(
             "text must not use stored_query_result, externaldata, external_data, "
@@ -1341,7 +1367,7 @@ def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
             "text can use evaluate only as 'evaluate <plugin>(', without hints, with one of: "
             + ", ".join(_EVENTHOUSE_ADHOC_PLUGINS) + "."
         )
-    return text
+    return text[: len(text) - len(expression)], expression
 
 
 def _eventhouse_adhoc_request(endpoint: str, database: str, datasets: dict, input_data: dict,
@@ -1363,25 +1389,28 @@ def _eventhouse_adhoc_request(endpoint: str, database: str, datasets: dict, inpu
     if "table" in dataset or "query" in dataset:
         # The base is on its own lines, so a // comment at its end cannot hide
         # the closing brace. The view can read the tables of its base; after the
-        # restrict statement the pipeline can read only the view.
+        # restrict statement the let statements of the caller and the pipeline
+        # can read only the view.
         view = _EVENTHOUSE_ADHOC_VIEW
         base = dataset["table"] if "table" in dataset else dataset["query"]
-        pipeline = _eventhouse_adhoc_text(input_data.get("text"), continuation=True)
+        statements, pipeline = _eventhouse_adhoc_text(input_data.get("text"), continuation=True)
+        if statements:
+            statements += "\n"
         csl = (
             f"let {view} = view() {{\n{base}\n}};\n"
             f"restrict access to ({view});\n"
-            f"{view}\n{pipeline}"
+            f"{statements}{view}\n{pipeline}"
         )
     else:
         # A scope has no base. The restrict statement names what the query can
         # read: the listed tables, or the tables, views and functions of the
-        # bound database.
+        # bound database. The let statements of the caller come after it.
         scope = (
             ", ".join(f"database().{table}" for table in dataset["tables"])
             if "tables" in dataset else "database().*"
         )
-        query = _eventhouse_adhoc_text(input_data.get("text"), continuation=False)
-        csl = f"restrict access to ({scope});\n{query}"
+        statements, query = _eventhouse_adhoc_text(input_data.get("text"), continuation=False)
+        csl = f"restrict access to ({scope});\n{statements}{query}"
     client_request_id = _eventhouse_client_request_id(input_data)
 
     timeout = dataset.get("timeoutSeconds", _EVENTHOUSE_ADHOC_DEFAULT_TIMEOUT_SECONDS)
