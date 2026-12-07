@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import socket
+import time
 from copy import deepcopy
 
 import aiohttp
@@ -1652,11 +1653,104 @@ def test_adhoc_text_must_be_one_pipeline(app, monkeypatch, text):
     "| evaluate\n\tdiffpatterns_text(EventType, State == 'TEXAS')",
     "| evaluate autocluster() | evaluate basket()",
     "| extend evaluated = 1, re_evaluate = 2, evaluate_count = 3",
+    "| project ['Event Type'], ['a.b-c']",
+    "| where ['Event Type'] in ('Hail', 'Flood') and (DeathsDirect > 0)",
+    "| project ['Event Type'] // the column\n| where (DeathsDirect > 1)",
+    "| extend first = dynamic(['a', 'b'])[0], total = (1 + 2)",
+    "| extend first = Tags[0], second = (Tags[1])",
+    "| where EventType matches regex '[A-Z](ail|lood)'",
+    "| join kind=inner (Dataset | project ['Event Type']) on ['Event Type']",
+    "| project _c, a_b, ['_x'], d = '_e_'",
+    "| where Id == guid(12345678-1234-1234-1234-123456789abc) or Name == "
+    "'12345678-1234-1234-1234-123456789abc'",
+    "| extend my_external_data = 1, external_data_rows = 2",
     "| take 1" + " " * 65528,
 ])
 def test_adhoc_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, text):
     _, _, session = _accept(app, monkeypatch, _adhoc(text), settings=_dataset_settings())
     assert session.captured_json["csl"] == _composed("StormEvents", text)
+
+
+@pytest.mark.parametrize("text", [
+    # An escape or adjacent parts in a ['name'] spell a denied name.
+    "| extend p = ['current_princip\\u0061l']()",
+    "| extend p = ['current_princip\\x61l']()",
+    "| extend p = ['current\\u005fprincipal']()",
+    "| extend p = ['current_' 'principal']()",
+    '| extend p = ["current_" "principal"]()',
+    "| union (['stored_query_resul\\u0074']('saved'))",
+    # Each call of a ['name'] is refused, with the white space and the comments
+    # that Kusto accepts before the '('.
+    "| extend n = ['strlen']('abc')",
+    "| extend n = [@'strlen']('abc')",
+    "| extend n = [h'strlen']('abc')",
+    "| extend n = [```strlen```]('abc')",
+    "| extend n = ['strlen' ]('abc')",
+    "| extend n = ['strlen' // note\n]('abc')",
+    "| extend n = ['strlen'] ('abc')",
+    "| extend n = ['strlen']\t\r\n('abc')",
+    "| extend n = ['strlen']\u200b('abc')",
+    "| extend n = ['strlen']\u00a0('abc')",
+    "| extend n = ['strlen']\ufeff('abc')",
+    "| extend n = ['strlen']\u180e('abc')",
+    "| extend n = ['strlen']\v('abc')",
+    "| extend n = ['strlen'] // note\n('abc')",
+    "| extend n = ['strlen'] // note\r('abc')",
+    "| extend n = ['strlen'] // note\u2028('abc')",
+    "| extend n = ['strlen'] // note\u2029 ('abc')",
+    "| extend n = ['strlen'] // one\n // two\n ('abc')",
+    "| extend n = ['strlen'] // one // two\n('abc')",
+    "| extend n = ['strlen'] // a[0] and ['b'] c\n('abc')",
+    "| invoke ['f']()",
+    # Internal names: __invoke calls a function by a name in a string. Two
+    # underscores in sequence are refused in each position, also in a string.
+    "| extend p = __invoke('current_' 'principal', typeof(string))",
+    "| extend n = __invoke('strlen', typeof(long), 'abc')",
+    "| extend n = ['__invok\\u0065']('strlen', typeof(long), 'abc')",
+    "| extend h = __hash_crc32(State)",
+    "| extend k = Details.__key",
+    "| __executeAndCache",
+    "|__executeAndCache",
+    "| project ['__name__']",
+    "| where Kind == '__main__'",
+    "| extend a__b = 1",
+    # After the closing quote of a parameter value, a token starts with no space.
+    "| distinct hint.strategy='shuffle'__invoke('current_' 'principal', typeof(string))",
+    "| distinct hint.strategy='shuffle'__invoke ('strlen', typeof(long), 'abc')",
+    "| summarize hint.strategy='shuffle'__invoke('count', typeof(long))",
+    "| parse kind='simple'__invoke('strcat', typeof(string), 'a', 'b') with x",
+    '| mv-expand bagexpansion="array"__invoke(\'pack_array\', typeof(dynamic), 1, 2)',
+    "| union kind='outer'__isFuzzy=true (Dataset)",
+    "| distinct hint.strategy='shuffle'__contextual_datatable'12345678-1234-1234-1234-123456789abc'",
+    # A token that starts with a digit.
+    "| extend n = 1__invoke('strlen', typeof(long), 'abc')",
+    "| extend n = 1e5__invoke('strlen', typeof(long), 'abc')",
+    # Kusto ends a GUID after 36 characters, so the name after it has no word boundary.
+    "| distinct hint.strategy=12345678-1234-1234-1234-abcdefabcdefcurrent_principal()",
+    "| summarize hint.strategy=12345678-1234-1234-1234-123456789abccount()",
+    "| where Id == 12345678-1234-1234-1234-123456789ABC_x",
+    # The other spellings of externaldata.
+    "| union (external_data(a:string)[h@'https://example.invalid/x.csv'])",
+    "| union (EXTERNAL_DATA(a:string)[h@'https://example.invalid/x.csv'])",
+    "| union (inline_external_table(a:string) kind=storage dataformat=txt "
+    "(h@'https://example.invalid/x'))",
+])
+def test_adhoc_text_cannot_hide_a_function_name(app, monkeypatch, text):
+    assert _reject(app, monkeypatch, _adhoc(text), settings=_dataset_settings()) == (
+        "INVALID_QUERY_INPUT", "BadRequest"
+    )
+
+
+def test_adhoc_name_check_time_grows_with_the_text_length(app):
+    # Each of these repeats a pattern that starts a new scan; a scan from each
+    # ']' to the end of the text would take minutes.
+    texts = [(pattern * 65536)[:65536] for pattern in
+             ("']//x", "'] ", "']\r", "//']", "']", "a", "12345678-", "12345678-1234-1234-1234-")]
+    started = time.perf_counter()
+    for text in texts:
+        assert app._eventhouse_calls_bracketed_name(text) is False
+        assert app._EVENTHOUSE_ADHOC_GUID_PATTERN.search(text) is None
+    assert time.perf_counter() - started < 5
 
 
 @pytest.mark.parametrize("text", [
@@ -1852,6 +1946,9 @@ def test_scope_text_is_sent_unchanged_after_the_restriction(app, monkeypatch, te
     "stored_query_result('saved')",
     "StormEvents | union (externaldata(a:string)[h@'https://example.invalid/x.csv'])",
     "print current_principal()",
+    "print p = ['current_' 'principal']()",
+    "print n = __invoke('strlen', typeof(long), 'abc')",
+    "external_data(a:string)[h@'https://example.invalid/x.csv']",
     "StormEvents | evaluate http_request('https://example.invalid/')",
     "StormEvents" + " " * 65536,
 ])

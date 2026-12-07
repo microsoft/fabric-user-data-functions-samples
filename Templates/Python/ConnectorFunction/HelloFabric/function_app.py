@@ -10,6 +10,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -647,13 +648,31 @@ _EVENTHOUSE_ADHOC_MAXIMUM_TIMEOUT_SECONDS = 180
 _EVENTHOUSE_ADHOC_MAXIMUM_RESULT_BYTES = 16777216
 _EVENTHOUSE_ADHOC_VIEW = "Dataset"
 # restrict access does not hide these, and they read outside the dataset: the
-# stored query results of the identity that runs the query, external storage,
-# and functions that describe that identity, the cluster or the database.
+# stored query results of the identity that runs the query, external storage
+# (externaldata, its alias external_data, and inline_external_table), and
+# functions that describe that identity, the cluster or the database.
 _EVENTHOUSE_ADHOC_DENIED_PATTERN = re.compile(
-    r"\b(?:stored_query_result|externaldata"
+    r"\b(?:stored_query_result|external_?data|inline_external_table"
     r"|current_(?:principal(?:_details|_is_member_of)?|cluster_endpoint|database|node_id))\b",
     re.ASCII | re.IGNORECASE,
 )
+# Names that start with two underscores are internal to Kusto: __invoke calls a
+# function by a name in a string, where the denied names cannot be seen, and
+# __contextual_datatable is an operand that no rule here knows. Quotes do not
+# make such a name safe: after the closing quote of a parameter value Kusto
+# starts the next token with no space (hint.strategy='x'__invoke(...)). Thus
+# the text cannot contain two underscores in sequence at all.
+_EVENTHOUSE_ADHOC_INTERNAL_MARK = "__"
+# Kusto ends a GUID that has no guid(...) around it after its 36 characters,
+# also when a letter follows. A denied name directly after it would have no
+# word boundary.
+_EVENTHOUSE_ADHOC_GUID_PATTERN = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"(?=[A-Za-z0-9_])"
+)
+# A // comment ends at a line feed. These are the other characters that can end it.
+_EVENTHOUSE_ADHOC_LINE_ENDS = frozenset("\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+_EVENTHOUSE_ADHOC_QUOTES = frozenset("'\"`~")
 # Plugins that compute on their input only. A plugin that calls a service, reads
 # storage, runs code or runs another query is not in this list.
 _EVENTHOUSE_ADHOC_PLUGINS = (
@@ -1234,6 +1253,46 @@ def _eventhouse_client_request_id(input_data: dict) -> str:
     return client_request_id
 
 
+def _eventhouse_is_gap(character: str) -> bool:
+    # White space for Kusto, with a margin: Unicode white space, format
+    # characters (zero width space, byte order mark) and control characters.
+    return character.isspace() or unicodedata.category(character) in ("Cf", "Cc")
+
+
+def _eventhouse_calls_bracketed_name(text: str) -> bool:
+    # ['name'](...) calls a function by a name in a string. An escape
+    # (['current_princip\u0061l']) or adjacent parts (['current_' 'principal'])
+    # then hide a denied name. Between the ']' and the '(' Kusto accepts white
+    # space and // comments. A comment ends at a line feed, and possibly at
+    # another line end, so the two readings of such a character are followed.
+    opened = False  # a token can start here after the ']' of a name
+    comment = False  # a comment after the ']' of a name can continue here
+    index, length = 0, len(text)
+    while index < length:
+        character = text[index]
+        if character == "]":
+            # A name ends with a quote, then white space or a comment.
+            before = text[index - 1] if index else ""
+            opened = before in _EVENTHOUSE_ADHOC_QUOTES or (
+                before != "" and _eventhouse_is_gap(before)
+            )
+        elif character == "\n":
+            opened, comment = opened or comment, False
+        elif character in _EVENTHOUSE_ADHOC_LINE_ENDS:
+            opened = opened or comment
+        elif _eventhouse_is_gap(character):
+            pass
+        elif opened and character == "(":
+            return True
+        elif (opened or comment) and text.startswith("//", index):
+            opened, comment = False, True
+            index += 1
+        else:
+            opened = False
+        index += 1
+    return False
+
+
 def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
     if (
         not isinstance(text, str)
@@ -1263,8 +1322,19 @@ def _eventhouse_adhoc_text(text: object, continuation: bool) -> str:
         )
     if _EVENTHOUSE_ADHOC_DENIED_PATTERN.search(text):
         raise _eventhouse_invalid_input(
-            "text must not use stored_query_result, externaldata, or the current_principal, "
-            "current_cluster_endpoint, current_database, and current_node_id functions."
+            "text must not use stored_query_result, externaldata, external_data, "
+            "inline_external_table, or the current_principal, current_cluster_endpoint, "
+            "current_database, and current_node_id functions."
+        )
+    if (
+        _eventhouse_calls_bracketed_name(text)
+        or _EVENTHOUSE_ADHOC_INTERNAL_MARK in text
+        or _EVENTHOUSE_ADHOC_GUID_PATTERN.search(text)
+    ):
+        raise _eventhouse_invalid_input(
+            "text must call functions by their plain names: a call in the form ['name'](...), "
+            "two underscores in sequence, and a GUID with a letter or a digit directly after "
+            "it are not accepted."
         )
     if _EVENTHOUSE_ADHOC_PLUGIN_PATTERN.search(text):
         raise _eventhouse_invalid_input(
