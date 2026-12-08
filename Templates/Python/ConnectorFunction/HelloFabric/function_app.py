@@ -346,14 +346,14 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         url = f"{_POWERBI_BASE}/datasets/{dataset_id}/executeDaxQueries"
     body = {"query": dax_query}
 
-    # Never log the query text or the token. Dataset id, route, Power BI request
+    # Never log the query text or the token. Dataset id, endpoint, Power BI request
     # id and timings are enough to correlate with the Power BI and host logs.
-    route = "internal" if baas_item_id else "public"
+    endpoint = "executeDaxQueriesInternal" if baas_item_id else "executeDaxQueries"
     loop = asyncio.get_running_loop()
     started = loop.time()
     deadline = started + _SEMANTIC_MODEL_TIMEOUT_SECONDS
-    logging.info("rayfin_semantic_model_v1: invocation started (route=%s, dataset=%s)",
-                 route, dataset_id)
+    logging.info("rayfin_semantic_model_v1: invocation started (endpoint=%s, dataset=%s)",
+                 endpoint, dataset_id)
 
     session = await _get_session()
 
@@ -366,7 +366,8 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
     except asyncio.TimeoutError:
         logging.warning(
             "rayfin_semantic_model_v1: Power BI did not respond within %ss "
-            "(route=%s, dataset=%s)", _SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS, route, dataset_id)
+            "(endpoint=%s, dataset=%s)",
+            _SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS, endpoint, dataset_id)
         return _error_response(
             "The semantic model did not respond in time. Simplify the query or try again later.",
             "Timeout", "network", "504",
@@ -374,13 +375,13 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
     except aiohttp.ClientError as error:
         # Type name only: the message can embed the endpoint.
         logging.warning("rayfin_semantic_model_v1: the Power BI request failed with %s "
-                        "(route=%s, dataset=%s)", type(error).__name__, route, dataset_id)
+                        "(endpoint=%s, dataset=%s)", type(error).__name__, endpoint, dataset_id)
         raise
 
     logging.info(
         "rayfin_semantic_model_v1: Power BI responded with HTTP %s in %dms "
-        "(route=%s, dataset=%s, requestId=%s)",
-        resp.status, (loop.time() - started) * 1000, route, dataset_id,
+        "(endpoint=%s, dataset=%s, requestId=%s)",
+        resp.status, (loop.time() - started) * 1000, endpoint, dataset_id,
         resp.headers.get("RequestId", ""),
     )
 
@@ -392,7 +393,7 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         except asyncio.TimeoutError:
             resp.close()
             logging.warning("rayfin_semantic_model_v1: Power BI error body timed out "
-                            "(route=%s, dataset=%s)", route, dataset_id)
+                            "(endpoint=%s, dataset=%s)", endpoint, dataset_id)
             return _error_response(
                 "The semantic model did not respond in time. Try again later.",
                 "Timeout", "network", "504",
@@ -443,8 +444,8 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
                 resp.close()
             log = logging.info if outcome == "completed" else logging.warning
             log("rayfin_semantic_model_v1: stream %s after %dms and %d bytes "
-                "(route=%s, dataset=%s)",
-                outcome, (loop.time() - started) * 1000, received, route, dataset_id)
+                "(endpoint=%s, dataset=%s)",
+                outcome, (loop.time() - started) * 1000, received, endpoint, dataset_id)
 
     return fn.StreamResponse(relay(), media_type=_ARROW_MEDIA_TYPE)
 
