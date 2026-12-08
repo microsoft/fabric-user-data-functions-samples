@@ -392,6 +392,145 @@ def test_execute_command_routes_to_mgmt_and_streams():
     asyncio.run(_check_execute_command_routes_to_mgmt_and_streams())
 
 
+# --- rayfin_semantic_model_v1: deadlines, cleanup and logging ------------------
+
+
+class _SemanticContent:
+    def __init__(self, chunks, stall_after=None):
+        self._chunks = chunks
+        self._stall_after = stall_after
+
+    async def iter_any(self):
+        for index, chunk in enumerate(self._chunks):
+            if self._stall_after is not None and index >= self._stall_after:
+                await asyncio.sleep(3600)
+            yield chunk
+
+
+class _SemanticResponse:
+    def __init__(self, chunks, status=200, stall_after=None):
+        self.status = status
+        self.headers = {"RequestId": "pbi-request-1"}
+        self.content = _SemanticContent(chunks, stall_after)
+        self.released = False
+        self.closed = False
+
+    async def text(self):
+        return '{"error":"bad query"}'
+
+    async def release(self):
+        self.released = True
+
+    def close(self):
+        self.closed = True
+
+
+class _SemanticSession:
+    def __init__(self, response, hang=False):
+        self._response = response
+        self._hang = hang
+        self.captured_url = None
+        self.captured_headers = None
+
+    async def post(self, url, json=None, headers=None):
+        self.captured_url = url
+        self.captured_headers = headers
+        if self._hang:
+            await asyncio.sleep(3600)
+        return self._response
+
+
+def _semantic_setup(session, **budgets):
+    mod = _load_function_app()
+
+    async def _fake_get_session():
+        return session
+
+    mod._get_session = _fake_get_session  # type: ignore[attr-defined]
+    for name, value in budgets.items():
+        setattr(mod, name, value)
+    return mod
+
+
+def _semantic_payload(**extra):
+    data = {"workspaceId": "ws-1", "itemId": "ds-1", "query": "EVALUATE T"}
+    data.update(extra)
+    return {"operation": "executeQuery", "input": data}
+
+
+async def _drain(body):
+    return [chunk async for chunk in body]
+
+
+async def _check_semantic_streams_releases_and_logs():
+    response = _SemanticResponse([b"a", b"b"])
+    session = _SemanticSession(response)
+    mod = _semantic_setup(session)
+    with patch.object(mod.logging, "info") as info:
+        result = await mod.rayfin_semantic_model_v1(_semantic_payload(baasItemId="app-1"), "tok")
+        assert await _drain(result.body) == [b"a", b"b"]
+    assert response.released is True and response.closed is False
+    assert session.captured_url.endswith("/models/ds-1/executeDaxQueriesInternal")
+    logged = " ".join(call.args[0] % call.args[1:] for call in info.call_args_list)
+    assert "requestId=pbi-request-1" in logged and "stream completed" in logged
+    assert "EVALUATE" not in logged and "tok" not in logged, "query and token must not be logged"
+
+
+async def _check_semantic_header_timeout_returns_timeout_result():
+    session = _SemanticSession(_SemanticResponse([]), hang=True)
+    mod = _semantic_setup(session, _SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS=0.05)
+    result = await asyncio.wait_for(mod.rayfin_semantic_model_v1(_semantic_payload(), "tok"), 5)
+    assert result.status_code == 200
+    assert result.headers == {"x-fabric-udf-status": "Timeout"}
+    assert json.loads(_body(result))["error"]["code"] == "Timeout"
+
+
+async def _check_semantic_stalled_stream_ends_at_deadline():
+    response = _SemanticResponse([b"a", b"b"], stall_after=1)
+    mod = _semantic_setup(_SemanticSession(response), _SEMANTIC_MODEL_TIMEOUT_SECONDS=0.2)
+    result = await mod.rayfin_semantic_model_v1(_semantic_payload(), "tok")
+    received = []
+    try:
+        await asyncio.wait_for(_collect(result.body, received), 5)
+        raise AssertionError("a stalled stream must end with a timeout")
+    except asyncio.TimeoutError:
+        pass
+    assert received == [b"a"]
+    assert response.closed is True and response.released is False
+
+
+async def _collect(body, received):
+    async for chunk in body:
+        received.append(chunk)
+
+
+async def _check_semantic_client_disconnect_closes_upstream():
+    response = _SemanticResponse([b"a", b"b"])
+    mod = _semantic_setup(_SemanticSession(response))
+    result = await mod.rayfin_semantic_model_v1(_semantic_payload(), "tok")
+    assert await result.body.__anext__() == b"a"
+    with patch.object(mod.logging, "warning") as warning:
+        await result.body.aclose()
+    assert response.closed is True and response.released is False
+    assert "client disconnected" in warning.call_args.args[0] % warning.call_args.args[1:]
+
+
+def test_semantic_streams_releases_and_logs():
+    asyncio.run(_check_semantic_streams_releases_and_logs())
+
+
+def test_semantic_header_timeout_returns_timeout_result():
+    asyncio.run(_check_semantic_header_timeout_returns_timeout_result())
+
+
+def test_semantic_stalled_stream_ends_at_deadline():
+    asyncio.run(_check_semantic_stalled_stream_ends_at_deadline())
+
+
+def test_semantic_client_disconnect_closes_upstream():
+    asyncio.run(_check_semantic_client_disconnect_closes_upstream())
+
+
 if __name__ == "__main__":
     test_streams_multiple_chunks_without_buffering()
     print("  ok: streams multiple chunks without buffering")
@@ -405,4 +544,12 @@ if __name__ == "__main__":
     print("  ok: o365 with accessToken uses fresh, closed, uncached client")
     test_o365_with_token_closes_on_connector_error()
     print("  ok: o365 token client is closed on connector error")
+    test_semantic_streams_releases_and_logs()
+    print("  ok: semantic model streams, releases and logs without query or token")
+    test_semantic_header_timeout_returns_timeout_result()
+    print("  ok: semantic model header timeout returns a Timeout result")
+    test_semantic_stalled_stream_ends_at_deadline()
+    print("  ok: semantic model stalled stream ends at the deadline")
+    test_semantic_client_disconnect_closes_upstream()
+    print("  ok: semantic model client disconnect closes the upstream response")
     print("ALL UDF STREAMING TESTS PASSED")

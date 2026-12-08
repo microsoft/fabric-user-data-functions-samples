@@ -307,6 +307,17 @@ async def rayfin_fabriciq_mcp_v1(
     )
 
 
+# The shared session has no read or total timeout, so without these budgets a
+# DAX query that never answers or stalls mid-stream keeps the invocation alive
+# until the host's 30-minute functionTimeout, which then restarts the worker and
+# fails every other in-flight invocation. Headers must arrive before BaaS's 100s
+# FuncSet call timeout, so a slow model returns a Timeout result instead of a
+# caller-side 504. The whole invocation ends before the UDF front end resets
+# the stream at ~240s.
+_SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS = 90
+_SEMANTIC_MODEL_TIMEOUT_SECONDS = 230
+
+
 @udf.streaming_function()
 async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.StreamResponse:
     input_data = payload.get("input", {})
@@ -335,16 +346,57 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         url = f"{_POWERBI_BASE}/datasets/{dataset_id}/executeDaxQueries"
     body = {"query": dax_query}
 
+    # Never log the query text or the token. Dataset id, route, Power BI request
+    # id and timings are enough to correlate with the Power BI and host logs.
+    route = "internal" if baas_item_id else "public"
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + _SEMANTIC_MODEL_TIMEOUT_SECONDS
+    logging.info("rayfin_semantic_model_v1: invocation started (route=%s, dataset=%s)",
+                 route, dataset_id)
+
     session = await _get_session()
 
     # `await session.post(...)` returns once the response *headers* are received
     # (aiohttp reads the body lazily via `resp.content`), so we learn the real
     # upstream status before deciding how to respond — without buffering the body.
-    resp = await session.post(url, json=body, headers=headers)
+    try:
+        async with asyncio.timeout(_SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS):
+            resp = await session.post(url, json=body, headers=headers)
+    except asyncio.TimeoutError:
+        logging.warning(
+            "rayfin_semantic_model_v1: Power BI did not respond within %ss "
+            "(route=%s, dataset=%s)", _SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS, route, dataset_id)
+        return _error_response(
+            "The semantic model did not respond in time. Simplify the query or try again later.",
+            "Timeout", "network", "504",
+        )
+    except aiohttp.ClientError as error:
+        # Type name only: the message can embed the endpoint.
+        logging.warning("rayfin_semantic_model_v1: the Power BI request failed with %s "
+                        "(route=%s, dataset=%s)", type(error).__name__, route, dataset_id)
+        raise
+
+    logging.info(
+        "rayfin_semantic_model_v1: Power BI responded with HTTP %s in %dms "
+        "(route=%s, dataset=%s, requestId=%s)",
+        resp.status, (loop.time() - started) * 1000, route, dataset_id,
+        resp.headers.get("RequestId", ""),
+    )
 
     if resp.status != 200:
         # Surface the upstream error verbatim and don't open a stream.
-        detail = await resp.text()   # fully drains the body -> connection returns to pool
+        try:
+            async with asyncio.timeout(max(0, deadline - loop.time())):
+                detail = await resp.text()   # fully drains the body -> connection returns to pool
+        except asyncio.TimeoutError:
+            resp.close()
+            logging.warning("rayfin_semantic_model_v1: Power BI error body timed out "
+                            "(route=%s, dataset=%s)", route, dataset_id)
+            return _error_response(
+                "The semantic model did not respond in time. Try again later.",
+                "Timeout", "network", "504",
+            )
         await resp.release()         # release the RESPONSE, never the shared session
         return fn.StreamResponse(
             iter([detail.encode("utf-8")]),
@@ -353,15 +405,46 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         )
 
     async def relay():
+        outcome, received = "completed", 0
+        # iter_any() yields each TCP read as soon as it lands -> lowest latency.
+        # Only the wait for the next chunk is bounded, never the yield, so the
+        # timeout cannot fire while the caller is consuming a chunk.
+        chunks = resp.content.iter_any().__aiter__()
         try:
-            # iter_any() yields each TCP read as soon as it lands -> lowest latency.
-            async for chunk in resp.content.iter_any():
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                try:
+                    chunk = await asyncio.wait_for(chunks.__anext__(), remaining)
+                except StopAsyncIteration:
+                    break
+                received += len(chunk)
                 yield chunk
+        except asyncio.TimeoutError:
+            outcome = "timed out"
+            raise
+        except GeneratorExit:
+            outcome = "client disconnected"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except aiohttp.ClientError as error:
+            outcome = f"failed with {type(error).__name__}"
+            raise
         finally:
-            # Release the response so its connection returns to the pool (or is
-            # closed if the client disconnected mid-stream). Do NOT close the
-            # shared session here.
-            await resp.release()
+            if outcome == "completed":
+                # Fully read: the connection returns to the pool. Do NOT close
+                # the shared session here.
+                await resp.release()
+            else:
+                # Drop the connection so Power BI stops producing the response.
+                resp.close()
+            log = logging.info if outcome == "completed" else logging.warning
+            log("rayfin_semantic_model_v1: stream %s after %dms and %d bytes "
+                "(route=%s, dataset=%s)",
+                outcome, (loop.time() - started) * 1000, received, route, dataset_id)
 
     return fn.StreamResponse(relay(), media_type=_ARROW_MEDIA_TYPE)
 
