@@ -43,7 +43,7 @@ MSIT routing through the shared Fabric origin and DXT reachability must be confi
 Redirects and caller-supplied routing/authentication values cannot change that endpoint.
 Backend authorization and routing checks remain authoritative; the adapter keeps URL-path GUID validation.
 
-Transport work is bounded to 230 seconds with up to 5 seconds for cleanup, below the documented 240-second UDF limit and BaaS's five-minute deadline.
+Transport work is bounded to 190 seconds with up to 5 seconds for cleanup, below the worker extension's 200-second streaming limit and BaaS's call timeout to FuncSet.
 The adapter requires Python 3.11+ for `asyncio.timeout`; the [published UDF runtime is Python 3.11, and the test runtime is Python 3.12](https://learn.microsoft.com/en-us/fabric/data-engineering/user-data-functions/user-data-functions-service-limits#service-limits).
 The template dependency pins are unchanged; ring-specific package/runtime validation and automatic provisioning remain release prerequisites.
 Binding pattern: `PYTHON/VariableLibrary/chat_completion_with_azure_openai.py`.

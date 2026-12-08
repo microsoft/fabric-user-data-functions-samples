@@ -307,6 +307,15 @@ async def rayfin_fabriciq_mcp_v1(
     )
 
 
+# The shared session has no read or total timeout, so without this budget a DAX
+# query that never answers or stalls mid-stream keeps the invocation alive until
+# the host's 30-minute functionTimeout, which then restarts the worker and fails
+# every other in-flight invocation. One request-level budget covers both the wait
+# for Power BI's headers and the body, and ends below the worker extension's 200s
+# streaming backstop so this adapter returns its own Timeout result first.
+_SEMANTIC_MODEL_TIMEOUT_SECONDS = 190
+
+
 @udf.streaming_function()
 async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.StreamResponse:
     input_data = payload.get("input", {})
@@ -335,16 +344,58 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         url = f"{_POWERBI_BASE}/datasets/{dataset_id}/executeDaxQueries"
     body = {"query": dax_query}
 
+    # Never log the query text or the token. Dataset id, endpoint, Power BI request
+    # id and timings are enough to correlate with the Power BI and host logs.
+    endpoint = "executeDaxQueriesInternal" if baas_item_id else "executeDaxQueries"
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    logging.info("rayfin_semantic_model_v1: invocation started (endpoint=%s, dataset=%s)",
+                 endpoint, dataset_id)
+
     session = await _get_session()
 
     # `await session.post(...)` returns once the response *headers* are received
     # (aiohttp reads the body lazily via `resp.content`), so we learn the real
     # upstream status before deciding how to respond — without buffering the body.
-    resp = await session.post(url, json=body, headers=headers)
+    # The total timeout keeps running until the response is released, so it also
+    # bounds the body reads below.
+    timeout = aiohttp.ClientTimeout(total=_SEMANTIC_MODEL_TIMEOUT_SECONDS, sock_connect=30)
+    try:
+        resp = await session.post(url, json=body, headers=headers, timeout=timeout)
+    except asyncio.TimeoutError:
+        logging.warning(
+            "rayfin_semantic_model_v1: Power BI did not respond within %ss "
+            "(endpoint=%s, dataset=%s)",
+            _SEMANTIC_MODEL_TIMEOUT_SECONDS, endpoint, dataset_id)
+        return _error_response(
+            "The semantic model did not respond in time. Simplify the query or try again later.",
+            "Timeout", "network", "504",
+        )
+    except aiohttp.ClientError as error:
+        # Type name only: the message can embed the endpoint.
+        logging.warning("rayfin_semantic_model_v1: the Power BI request failed with %s "
+                        "(endpoint=%s, dataset=%s)", type(error).__name__, endpoint, dataset_id)
+        raise
+
+    logging.info(
+        "rayfin_semantic_model_v1: Power BI responded with HTTP %s in %dms "
+        "(endpoint=%s, dataset=%s, requestId=%s)",
+        resp.status, (loop.time() - started) * 1000, endpoint, dataset_id,
+        resp.headers.get("RequestId", ""),
+    )
 
     if resp.status != 200:
         # Surface the upstream error verbatim and don't open a stream.
-        detail = await resp.text()   # fully drains the body -> connection returns to pool
+        try:
+            detail = await resp.text()   # fully drains the body -> connection returns to pool
+        except asyncio.TimeoutError:
+            resp.close()
+            logging.warning("rayfin_semantic_model_v1: Power BI error body timed out "
+                            "(endpoint=%s, dataset=%s)", endpoint, dataset_id)
+            return _error_response(
+                "The semantic model did not respond in time. Try again later.",
+                "Timeout", "network", "504",
+            )
         await resp.release()         # release the RESPONSE, never the shared session
         return fn.StreamResponse(
             iter([detail.encode("utf-8")]),
@@ -353,15 +404,36 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
         )
 
     async def relay():
+        outcome, received = "completed", 0
         try:
             # iter_any() yields each TCP read as soon as it lands -> lowest latency.
             async for chunk in resp.content.iter_any():
+                received += len(chunk)
                 yield chunk
+        except asyncio.TimeoutError:
+            outcome = "timed out"
+            raise
+        except GeneratorExit:
+            outcome = "client disconnected"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except aiohttp.ClientError as error:
+            outcome = f"failed with {type(error).__name__}"
+            raise
         finally:
-            # Release the response so its connection returns to the pool (or is
-            # closed if the client disconnected mid-stream). Do NOT close the
-            # shared session here.
-            await resp.release()
+            if outcome == "completed":
+                # Fully read: the connection returns to the pool. Do NOT close
+                # the shared session here.
+                await resp.release()
+            else:
+                # Drop the connection so Power BI stops producing the response.
+                resp.close()
+            log = logging.info if outcome == "completed" else logging.warning
+            log("rayfin_semantic_model_v1: stream %s after %dms and %d bytes "
+                "(endpoint=%s, dataset=%s)",
+                outcome, (loop.time() - started) * 1000, received, endpoint, dataset_id)
 
     return fn.StreamResponse(relay(), media_type=_ARROW_MEDIA_TYPE)
 
@@ -369,8 +441,9 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
 # Connector-neutral MCP streamable-HTTP transport. Keep in this file until
 # ConnectorFunction deployment supports multiple Python source files.
 _MCP_PROTOCOL = "2025-06-18"
-# Leave 5 seconds for session cleanup, below UDF's 240s and BaaS's 300s deadline.
-_MCP_TIMEOUT_SECONDS = 230
+# Leave 5 seconds for session cleanup, below the worker extension's 200s
+# streaming backstop and BaaS's FuncSet call timeout.
+_MCP_TIMEOUT_SECONDS = 190
 _MCP_MAX_INITIALIZE_BYTES = 16 * 1024 * 1024
 
 
@@ -399,7 +472,7 @@ async def _mcp_relay(session, endpoint, headers, message):
             raise asyncio.TimeoutError()
         return await session.post(
             endpoint, json=document, headers=headers, allow_redirects=False,
-            timeout=aiohttp.ClientTimeout(total=remaining, sock_connect=30, sock_read=210),
+            timeout=aiohttp.ClientTimeout(total=remaining, sock_connect=30, sock_read=170),
         )
 
     async def close():
@@ -1227,8 +1300,8 @@ _ACN_CONNECTORS = {
     "kusto": ("azure.connectors.kusto", "KustoClient"),
 }
 # Long-running operations (Azure Data Explorer queries) poll until done; the whole
-# poll is bounded so it ends before the function's own execution limit.
-_ACN_LRO_TIMEOUT_SECONDS = 230
+# poll is bounded so it ends before the worker extension's 200s streaming backstop.
+_ACN_LRO_TIMEOUT_SECONDS = 190
 # Keyed by (slug, connectionRuntimeUrl). Deliberately never closed: each client
 # owns an aiohttp pool and a credential, and rebuilding both per invocation
 # would cost a handshake and an IMDS probe.
