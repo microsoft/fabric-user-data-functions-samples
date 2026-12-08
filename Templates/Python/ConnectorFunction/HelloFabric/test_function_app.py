@@ -399,11 +399,15 @@ class _SemanticContent:
     def __init__(self, chunks, stall_after=None):
         self._chunks = chunks
         self._stall_after = stall_after
+        self.deadline = None
 
     async def iter_any(self):
         for index, chunk in enumerate(self._chunks):
             if self._stall_after is not None and index >= self._stall_after:
-                await asyncio.sleep(3600)
+                # aiohttp's total timeout keeps running while the body is read.
+                loop = asyncio.get_running_loop()
+                await asyncio.sleep(max(0, self.deadline - loop.time()))
+                raise asyncio.TimeoutError()
             yield chunk
 
 
@@ -431,12 +435,16 @@ class _SemanticSession:
         self._hang = hang
         self.captured_url = None
         self.captured_headers = None
+        self.captured_timeout = None
 
-    async def post(self, url, json=None, headers=None):
+    async def post(self, url, json=None, headers=None, timeout=None):
         self.captured_url = url
         self.captured_headers = headers
+        self.captured_timeout = timeout
         if self._hang:
-            await asyncio.sleep(3600)
+            await asyncio.sleep(timeout.total)
+            raise asyncio.TimeoutError()
+        self._response.content.deadline = asyncio.get_running_loop().time() + timeout.total
         return self._response
 
 
@@ -471,14 +479,15 @@ async def _check_semantic_streams_releases_and_logs():
         assert await _drain(result.body) == [b"a", b"b"]
     assert response.released is True and response.closed is False
     assert session.captured_url.endswith("/models/ds-1/executeDaxQueriesInternal")
+    assert session.captured_timeout.total == mod._SEMANTIC_MODEL_TIMEOUT_SECONDS
     logged = " ".join(call.args[0] % call.args[1:] for call in info.call_args_list)
     assert "requestId=pbi-request-1" in logged and "stream completed" in logged
     assert "EVALUATE" not in logged and "tok" not in logged, "query and token must not be logged"
 
 
-async def _check_semantic_header_timeout_returns_timeout_result():
+async def _check_semantic_timeout_before_response_returns_timeout_result():
     session = _SemanticSession(_SemanticResponse([]), hang=True)
-    mod = _semantic_setup(session, _SEMANTIC_MODEL_HEADERS_TIMEOUT_SECONDS=0.05)
+    mod = _semantic_setup(session, _SEMANTIC_MODEL_TIMEOUT_SECONDS=0.05)
     result = await asyncio.wait_for(mod.rayfin_semantic_model_v1(_semantic_payload(), "tok"), 5)
     assert result.status_code == 200
     assert result.headers == {"x-fabric-udf-status": "Timeout"}
@@ -519,8 +528,8 @@ def test_semantic_streams_releases_and_logs():
     asyncio.run(_check_semantic_streams_releases_and_logs())
 
 
-def test_semantic_header_timeout_returns_timeout_result():
-    asyncio.run(_check_semantic_header_timeout_returns_timeout_result())
+def test_semantic_timeout_before_response_returns_timeout_result():
+    asyncio.run(_check_semantic_timeout_before_response_returns_timeout_result())
 
 
 def test_semantic_stalled_stream_ends_at_deadline():
@@ -546,8 +555,8 @@ if __name__ == "__main__":
     print("  ok: o365 token client is closed on connector error")
     test_semantic_streams_releases_and_logs()
     print("  ok: semantic model streams, releases and logs without query or token")
-    test_semantic_header_timeout_returns_timeout_result()
-    print("  ok: semantic model header timeout returns a Timeout result")
+    test_semantic_timeout_before_response_returns_timeout_result()
+    print("  ok: semantic model timeout before a response returns a Timeout result")
     test_semantic_stalled_stream_ends_at_deadline()
     print("  ok: semantic model stalled stream ends at the deadline")
     test_semantic_client_disconnect_closes_upstream()
