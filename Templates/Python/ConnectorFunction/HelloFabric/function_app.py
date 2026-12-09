@@ -1632,6 +1632,8 @@ _ACN_CONNECTORS = {
     "planner": ("azure.connectors.planner", "PlannerClient"),
     "azuread": ("azure.connectors.azure_ad", "AzureADClient"),
     "kusto": ("azure.connectors.kusto", "KustoClient"),
+    "visualstudioteamservices": (
+        "azure.connectors.visual_studio_team_services", "VisualStudioTeamServicesClient"),
 }
 # Long-running operations (Azure Data Explorer queries) poll until done; the whole
 # poll is bounded so it ends before the function's own execution limit.
@@ -2534,3 +2536,180 @@ _KUSTO_OPERATIONS = {
 @udf.streaming_function()
 async def rayfin_kusto_v1(payload: dict) -> fn.StreamResponse:
     return await _invoke_acn("kusto", _KUSTO_OPERATIONS, payload)
+
+
+# Azure DevOps (Delegated only): the signed-in user's own ACN
+# "visualstudioteamservices" connection, so calls run with that user's org
+# permissions. Reads plus three work-item writes. Excluded: raw httpRequest,
+# work-item deletes and links, build queueing, pipeline runs and releases.
+def _ado(d: dict, *names: str) -> dict:
+    # Every operation except listAccountsAsync is scoped to an organization.
+    return {"account": _required(d, "account"), **{name: _required(d, name) for name in names}}
+
+
+def _ado_id(d: dict, name: str) -> int:
+    return _integer(_required_key(d, name), name)
+
+
+def _ado_optional_id(d: dict, name: str) -> Optional[int]:
+    value = d.get(name)
+    return None if value is None else _integer(value, name)
+
+
+def _ado_optional_bool(d: dict, name: str) -> Optional[bool]:
+    value = d.get(name)
+    return None if value is None else _bool(value)
+
+
+def _ado_work_item_ids(d: dict) -> str:
+    value = _required(d, "workItemIds")
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, list):
+        raise ValueError("'workItemIds' must be a list or comma-separated string")
+    return ",".join(str(_integer(item.strip() if isinstance(item, str) else item, "workItemIds"))
+                    for item in items)
+
+
+def _ado_search(d: dict) -> dict:
+    request = {
+        "searchText": _required(d, "searchText"),
+        "$top": _query(d, "top"),
+        "$skip": _query(d, "skip"),
+        "filters": d.get("filters"),
+        "$orderBy": d.get("orderBy"),
+        "includeFacets": _ado_optional_bool(d, "includeFacets"),
+    }
+    return {name: value for name, value in request.items() if value is not None}
+
+
+def _ado_work_item(d: dict, *, create: bool) -> dict:
+    request = _required(d, "request")
+    if not isinstance(request, dict):
+        raise ValueError("'request' must be an object")
+    if create and not request.get("title"):
+        raise ValueError("'request.title' is required for this operation")
+    return request
+
+
+_VISUALSTUDIOTEAMSERVICES_OPERATIONS = {
+    "listAccountsAsync": ("list_accounts", lambda d: {}),
+    "listProjectsAsync": ("list_projects", lambda d: _ado(d)),
+    "listTeamsAsync": ("list_teams", lambda d: _ado(d, "project")),
+    "listTeamMembersAsync": ("list_team_members", lambda d: _ado(d, "project", "team")),
+    "listIterationsAsync": ("list_iterations", lambda d: _ado(d, "project", "team")),
+    "searchWorkItemsAsync": ("search_work_items", lambda d: {
+        **_ado(d, "project"), "input": _ado_search(d),
+    }),
+    "getWorkItemDetailsAsync": ("get_work_item_details", lambda d: {
+        **_ado(d, "project"),
+        "id": str(_ado_id(d, "workItemId")),
+        "type_name": _required(d, "workItemType"),
+    }),
+    "listWorkItemsAsync": ("list_work_items", lambda d: {
+        **_ado(d, "project"),
+        "work_item_ids": _ado_work_item_ids(d),
+        "work_item_type": d.get("workItemType"),
+    }),
+    "listWorkItemChildrenAsync": ("list_work_item_children", lambda d: {
+        **_ado(d, "project"),
+        "id": str(_ado_id(d, "workItemId")),
+        "work_item_type": d.get("workItemType"),
+    }),
+    "getWorkItemCommentsAsync": ("get_work_item_comments", lambda d: {
+        **_ado(d, "project"),
+        "work_item_id": _ado_id(d, "workItemId"),
+        "top": _query(d, "top"),
+        "order": d.get("order"),
+        "include_deleted": _ado_optional_bool(d, "includeDeleted"),
+        "expand": d.get("expand"),
+    }),
+    "listWorkItemTypesAsync": ("list_work_item_types", lambda d: _ado(d, "project")),
+    "listWorkItemFieldsAsync": ("list_work_item_fields", lambda d: {
+        **_ado(d), "project": d.get("project"), "expand": d.get("expand"),
+    }),
+    "getWorkItemSchemaForCreateAsync": ("get_work_item_schema_for_create", lambda d: {
+        **_ado(d, "project"),
+        "type_name": _required(d, "workItemType"),
+        "only_required_fields": _ado_optional_bool(d, "onlyRequiredFields"),
+        "only_dynamic_fields": _ado_optional_bool(d, "onlyDynamicFields"),
+        "mark_required_fields": _ado_optional_bool(d, "markRequiredFields"),
+    }),
+    "listRootQueryFoldersAsync": ("list_root_query_folders", lambda d: _ado(d, "project")),
+    "listQueriesInFolderAsync": ("list_queries_in_folder", lambda d: {
+        **_ado(d, "project"), "folder_path": _required(d, "folderPath"),
+    }),
+    "listQueryResultsAsync": ("list_query_results", lambda d: {
+        **_ado(d, "project"),
+        "query_id": _required(d, "queryId"),
+        "work_items_count": _ado_optional_id(d, "workItemsCount"),
+        "throw_if_query_changed": _ado_optional_bool(d, "throwIfQueryChanged"),
+    }),
+    "listGitRepositoriesAsync": ("list_git_repositories", lambda d: _ado(d, "project")),
+    "listGitRefsAsync": ("list_git_refs", lambda d: _ado(d, "project", "repository")),
+    "getGitItemAsync": ("get_git_item", lambda d: {
+        **_ado(d, "project", "path"),
+        "repository_id": _required(d, "repository"),
+        "include_content": _ado_optional_bool(d, "includeContent"),
+        "version_descriptor_version": d.get("version"),
+        "version_descriptor_version_type": d.get("versionType"),
+    }),
+    "listBuildDefinitionsAsync": ("list_build_definitions", lambda d: _ado(d, "project")),
+    "listBuildsAsync": ("list_builds", lambda d: {
+        **_ado(d, "project"),
+        "definitions": d.get("definitions"),
+        "build_number": d.get("buildNumber"),
+        "branch_name": d.get("branchName"),
+        "result_filter": d.get("resultFilter"),
+        "status_filter": d.get("statusFilter"),
+        "reason_filter": d.get("reasonFilter"),
+        "requested_for": d.get("requestedFor"),
+        "min_time": d.get("minTime"),
+        "max_time": d.get("maxTime"),
+        "top": _query(d, "top"),
+        "query_order": d.get("queryOrder"),
+        "tag_filters": d.get("tagFilters"),
+    }),
+    "getBuildAsync": ("get_build", lambda d: {
+        **_ado(d, "project"), "build_id": _ado_id(d, "buildId"),
+    }),
+    "listBuildTimelineAsync": ("list_build_timeline", lambda d: {
+        **_ado(d, "project"),
+        "build_id": _ado_id(d, "buildId"),
+        "timeline_id": d.get("timelineId"),
+        "change_id": _ado_optional_id(d, "changeId"),
+        "plan_id": d.get("planId"),
+    }),
+    "listPipelinesAsync": ("list_pipelines", lambda d: _ado(d, "project")),
+    "listPipelineRunsAsync": ("list_pipeline_runs", lambda d: {
+        **_ado(d, "project"), "pipeline_id": _ado_id(d, "pipelineId"),
+    }),
+    "getPipelineRunAsync": ("get_pipeline_run", lambda d: {
+        **_ado(d, "project"),
+        "pipeline_id": _ado_id(d, "pipelineId"),
+        "run_id": _ado_id(d, "runId"),
+    }),
+    # Writes. createWorkItemAsync returns only the fields it set.
+    "createWorkItemAsync": ("create_work_item", lambda d: {
+        **_ado(d, "project"),
+        "type_": _required(d, "workItemType"),
+        "input": _ado_work_item(d, create=True),
+        "should_return_all_fields": False,
+    }),
+    "updateWorkItemAsync": ("update_work_item", lambda d: {
+        **_ado(d),
+        "id": str(_ado_id(d, "workItemId")),
+        "input": _ado_work_item(d, create=False),
+        "project": d.get("project"),
+        "type_": d.get("workItemType"),
+    }),
+    "createWorkItemCommentAsync": ("create_work_item_comment", lambda d: {
+        **_ado(d, "project"),
+        "work_item_id": _ado_id(d, "workItemId"),
+        "input": {"text": _required(d, "text")},
+    }),
+}
+
+
+@udf.streaming_function()
+async def rayfin_visualstudioteamservices_v1(payload: dict) -> fn.StreamResponse:
+    return await _invoke_acn("visualstudioteamservices", _VISUALSTUDIOTEAMSERVICES_OPERATIONS, payload)
