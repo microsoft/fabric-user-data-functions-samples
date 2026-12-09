@@ -72,6 +72,9 @@ Test and validate your function code and share the conclusions of the test in th
 - Test that required libraries are commonly available or document special requirements
 - Ensure function handles errors appropriately
 
+### Templates with packaged artifacts
+- After editing a template's `function_app.py` (for example `Templates/Python/ConnectorFunction/HelloFabric`), run `python tools/repack.py` to regenerate `functions.metadata`, `Deploy.zip` and `SourceCode.zip`, and commit the result. CI runs `python tools/repack.py --check` and fails if they are stale.
+
 ### 5. Submission
 - Submit a Pull Request (PR) to the repository
 - Include a clear description of what your sample does
