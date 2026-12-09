@@ -17,6 +17,7 @@ import sys
 import types
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlparse
 import zipfile
 import zipimport
 
@@ -33,6 +34,16 @@ RING_ROUTES = (
     ("MSIT", "https://api.powerbi.com", "https://api.fabric.microsoft.com"),
     ("Production", "https://api.powerbi.com", "https://api.fabric.microsoft.com"),
 )
+
+
+def default_fabric_origin(powerbi_base):
+    """Fabric origin for the branch default; tools/sync_ring.py sets that default per ring branch."""
+    parsed = urlparse(powerbi_base)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    assert powerbi_base == f"{origin}/v1.0/myorg", powerbi_base
+    fabric = next((f for _, p, f in RING_ROUTES if p == origin), None)
+    assert fabric is not None, f"default {powerbi_base} is not a known ring"
+    return fabric
 WORKSPACE = "11111111-1111-4111-8111-111111111111"
 ITEM = "22222222-2222-4222-8222-222222222222"
 INITIALIZE = {
@@ -84,6 +95,7 @@ def _load_function_app():
 
 with _without_api_environment():
     APP = _load_function_app()
+DEFAULT_ORIGIN = default_fabric_origin(APP._POWERBI_BASE)
 
 
 def message(method, params=None, request_id="request-1"):
@@ -223,7 +235,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(body), rpc(ANSWER, request["id"]))
         self.assertEqual(self.records[2][0], request)
         self.assertFalse(any(m["method"] == "tools/list" for m, _ in self.records))
-        self.assertEqual(self.resolved[0], f"{TEST_ORIGIN}/v1/mcp/workspaces/{WORKSPACE}/dataagents/{ITEM}/agent")
+        self.assertEqual(self.resolved[0], f"{DEFAULT_ORIGIN}/v1/mcp/workspaces/{WORKSPACE}/dataagents/{ITEM}/agent")
 
     async def test_rpc_method_cannot_bypass_the_authorized_connector_operation(self):
         for operation in ("getInfo", "getTask", "getTaskResult", "cancelTask"):
@@ -416,9 +428,9 @@ class ArchiveTests(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             with _without_api_environment():
                 loader.exec_module(module)
-            self.assertEqual(module._POWERBI_BASE, f"{TEST_ORIGIN}/v1.0/myorg")
+            self.assertEqual(module._POWERBI_BASE, APP._POWERBI_BASE)
             self.assertEqual(module._data_agent_endpoint(payload()["input"]),
-                             f"{TEST_ORIGIN}/v1/mcp/workspaces/{WORKSPACE}/dataagents/{ITEM}/agent")
+                             f"{default_fabric_origin(module._POWERBI_BASE)}/v1/mcp/workspaces/{WORKSPACE}/dataagents/{ITEM}/agent")
             for ring, powerbi, fabric in RING_ROUTES:
                 loader = zipimport.zipimporter(str(path))
                 spec = importlib.util.spec_from_loader("function_app", loader)
