@@ -165,9 +165,8 @@ def main(argv):
         for p in problems:
             print(f"  - {p}")
         print(
-            "\nFix: regenerate functions.metadata (or update the function "
-            "code) so every @udf function in the scriptFile has exactly one "
-            "matching metadata entry, then repack the archive."
+            "\nFix: run `python tools/repack.py` to regenerate functions.metadata "
+            "and repack the archives from function_app.py, then commit the result."
         )
         return 1
     print(
