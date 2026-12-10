@@ -75,6 +75,12 @@ Test and validate your function code and share the conclusions of the test in th
 ### Templates with packaged artifacts
 - After editing a template's `function_app.py` (for example `Templates/Python/ConnectorFunction/HelloFabric`), run `python tools/repack.py` to regenerate `functions.metadata`, `Deploy.zip` and `SourceCode.zip`, and commit the result. CI runs `python tools/repack.py --check` and fails if they are stale.
 
+### Ring branches for the ConnectorFunction template
+- `connector-function-v1` (TEST/EDOG) and `connector-function-daily` (Daily) are kept identical except for one line: the default in `_POWERBI_BASE = os.environ.get("POWERBI_API_BASE", "...")` in `Templates/Python/ConnectorFunction/HelloFabric/function_app.py`, plus `Deploy.zip` and `SourceCode.zip`, which embed that file. `connector-function-prod` releases independently and is not part of this sync.
+- To set a branch's default, run `python tools/sync_ring.py --ring <v1|daily>`. It rewrites that one line and reruns `tools/repack.py`. CI runs `python tools/sync_ring.py --check --branch <base branch>` and fails if a ring branch has the other ring's default.
+- The `Sync ring branches` workflow (`.github/workflows/sync-rings.yml`) runs on every push to either ring branch. It copies the pushed branch's tree onto the other ring branch, restores that ring's default, validates the result and opens or updates a pull request from `automation/sync-<source>-to-<target>`. A maintainer reviews and merges it, so each ring still releases on its own schedule. When the trees already match, it closes any open sync pull request instead, which is why merging a sync pull request does not bounce back.
+- Known limits: the repository setting "Allow GitHub Actions to create and approve pull requests" must be enabled for the workflow to open pull requests. Pull requests opened with `GITHUB_TOKEN` do not trigger `pull_request` workflows, so the sync job runs the same validations itself; close and reopen a sync pull request to run the normal CI. The sync copies the whole tree, so a change that lands on the target ring while a sync pull request is open shows up in the next sync pull request as a revert; merge or update pending sync pull requests before landing changes on the other ring.
+
 ### 5. Submission
 - Submit a Pull Request (PR) to the repository
 - Include a clear description of what your sample does
