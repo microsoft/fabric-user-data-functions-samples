@@ -2,8 +2,7 @@
 
 `rayfin_data_agent_v1(payload, fabricClient)` uses the Fabric generic connection and a connector-neutral `_mcp_*` section in `function_app.py`.
 No extra module, wheel, or package is required.
-This Daily template promotes the Data Agent implementation from [TEST PR #124](https://github.com/microsoft/fabric-user-data-functions-samples/pull/124), paired with [SDK PR #2067](https://github.com/microsoft/project-rayfin/pull/2067).
-Daily's existing semantic-model, Kusto, and Office365Users functions and dependency pins are preserved; unrelated TEST telemetry changes are not promoted here.
+This adapter was introduced in [TEST PR #124](https://github.com/microsoft/fabric-user-data-functions-samples/pull/124), paired with [SDK PR #2067](https://github.com/microsoft/project-rayfin/pull/2067), and is mirrored to Daily with the rest of this template.
 The SDK owns JSON-RPC message construction, bounded JSON/SSE decoding, response-ID and shape validation, discovery, history formatting, task selection, and error classification.
 See the [SDK README](https://github.com/microsoft/project-rayfin/blob/main/packages/typescript-sdk/connector-fabric-dataagent/README.md) for the app API, errors, and migration guidance.
 
@@ -30,11 +29,12 @@ Upgrade the SDK and adapter together.
 The endpoint is `{origin}/v1/mcp/workspaces/{workspaceId}/dataagents/{itemId}/agent`.
 The deployment's `POWERBI_API_BASE` uses a Power BI host, not a Fabric host.
 An explicit HTTPS-origin map chooses the MCP origin; unsupported origins fail with HTTP 503 before obtaining a token.
+When `POWERBI_API_BASE` is unset, the default is `_POWERBI_BASE` in `function_app.py`, which `tools/sync_ring.py` sets per ring branch (TEST/EDOG on `connector-function-v1`, Daily on `connector-function-daily`).
 
 | Power BI host | Fabric MCP origin | Ring |
 | --- | --- | --- |
 | `powerbiapi.analysis-df.windows.net` | `https://powerbiapi.analysis-df.windows.net` | TEST/EDOG |
-| `dailyapi.powerbi.com` | `https://dailyapi.fabric.microsoft.com` | Daily; this branch's default |
+| `dailyapi.powerbi.com` | `https://dailyapi.fabric.microsoft.com` | Daily |
 | `dxtapi.powerbi.com` | `https://dxtapi.fabric.microsoft.com` | DXT/BCDR |
 | `api.powerbi.com` | `https://api.fabric.microsoft.com` | MSIT and production |
 
