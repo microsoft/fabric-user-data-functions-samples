@@ -1,0 +1,221 @@
+# Mirrors connector-function-v1 (TEST/EDOG) and connector-function-daily (Daily)
+# in both directions through pull requests.
+#
+# A push to either ring branch copies that branch's tree onto the other ring
+# branch, restores the target ring's _POWERBI_BASE default with
+# tools/sync_ring.py (which also regenerates Deploy.zip and SourceCode.zip),
+# validates the result and opens or updates a pull request from
+# automation/sync-<source-ring>-to-<target-ring>. A maintainer reviews and
+# merges it, so each ring still releases on its own schedule.
+#
+# No ping-pong: merging a sync pull request pushes to the target ring, which
+# runs this workflow in the other direction. That run builds a tree equal to the
+# branch it targets, finds no diff and closes any open sync pull request.
+#
+# Known limits:
+# 1. The organization does not allow GitHub Actions to create pull requests, so
+#    `gh pr create` is rejected. The job then passes with a warning and writes a
+#    prefilled "Create pull request" link to the run summary. A maintainer opens
+#    the sync pull request from that link. If the setting is ever allowed, the
+#    job opens the pull request itself with no change here.
+# 2. Pushes made with GITHUB_TOKEN do not trigger workflows, so this job runs
+#    the same validations as CI before pushing. When the job later force-pushes
+#    an open sync pull request, close and reopen it to run the normal CI again.
+# 3. The whole tree is copied, so a change that lands on the target ring while a
+#    sync pull request is open appears as a revert in the next sync pull request.
+#    The pull request body warns when sync pull requests are open in both
+#    directions.
+name: Sync ring branches
+
+on:
+  push:
+    branches:
+      - connector-function-v1
+      - connector-function-daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-rings-to-${{ github.ref_name == 'connector-function-v1' && 'connector-function-daily' || 'connector-function-v1' }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'microsoft/fabric-user-data-functions-samples' &&
+      (github.ref_name == 'connector-function-v1' || github.ref_name == 'connector-function-daily')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      SOURCE_BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Plan the sync
+        id: plan
+        run: python tools/sync_ring.py --plan --branch "$SOURCE_BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Build the mirrored tree
+        id: build
+        env:
+          SOURCE_RING: ${{ steps.plan.outputs.source_ring }}
+          TARGET_RING: ${{ steps.plan.outputs.target_ring }}
+          TARGET_BRANCH: ${{ steps.plan.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags origin \
+            "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" \
+            "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          source_sha=$(git rev-parse "origin/${SOURCE_BRANCH}")
+          sync_branch="automation/sync-${SOURCE_RING}-to-${TARGET_RING}"
+
+          git checkout -B "$sync_branch" "origin/${TARGET_BRANCH}"
+          # Replace the whole tree so additions, edits and deletions all propagate.
+          git rm -rq .
+          git checkout "$source_sha" -- .
+          python tools/sync_ring.py --ring "$TARGET_RING" --baseline-ref "origin/${TARGET_BRANCH}"
+          git add -A
+
+          {
+            echo "source_sha=${source_sha}"
+            echo "sync_branch=${sync_branch}"
+            if git diff --cached --quiet "origin/${TARGET_BRANCH}"; then
+              echo "changed=false"
+            else
+              echo "changed=true"
+            fi
+          } >> "$GITHUB_OUTPUT"
+          git diff --cached --stat "origin/${TARGET_BRANCH}"
+
+      - name: Close stale sync pull requests
+        if: steps.build.outputs.changed == 'false'
+        env:
+          TARGET_BRANCH: ${{ steps.plan.outputs.target_branch }}
+          SYNC_BRANCH: ${{ steps.build.outputs.sync_branch }}
+        run: |
+          set -euo pipefail
+          echo "${TARGET_BRANCH} already matches ${SOURCE_BRANCH}; nothing to sync."
+          for pr in $(gh pr list --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" --state open --json number --jq '.[].number'); do
+            gh pr close "$pr" --comment "Closing: ${TARGET_BRANCH} already matches ${SOURCE_BRANCH}@${GITHUB_SHA::7} apart from the ring default."
+          done
+          if git ls-remote --exit-code --heads origin "$SYNC_BRANCH" > /dev/null; then
+            git push origin --delete "$SYNC_BRANCH"
+          fi
+
+      # Same checks as validate-function-metadata.yml, which does not run on
+      # pull requests opened with GITHUB_TOKEN.
+      - name: Validate the mirrored tree
+        if: steps.build.outputs.changed == 'true'
+        env:
+          TARGET_BRANCH: ${{ steps.plan.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          python .github/scripts/check_function_metadata.py
+          python tools/repack.py --check
+          python tools/sync_ring.py --check --branch "$TARGET_BRANCH"
+          python -B -m unittest discover -s tools -p "test_*.py"
+          python .github/scripts/check_zip_permissions.py
+          python -m pip install azure-connectors==1.0.0
+          python -B -m unittest discover -s Templates/Python/ConnectorFunction/HelloFabric -p "test_acn*.py"
+
+      - name: Open or update the sync pull request
+        if: steps.build.outputs.changed == 'true'
+        env:
+          SOURCE_RING: ${{ steps.plan.outputs.source_ring }}
+          TARGET_RING: ${{ steps.plan.outputs.target_ring }}
+          TARGET_BRANCH: ${{ steps.plan.outputs.target_branch }}
+          SOURCE_SHA: ${{ steps.build.outputs.source_sha }}
+          SYNC_BRANCH: ${{ steps.build.outputs.sync_branch }}
+        run: |
+          set -euo pipefail
+          short_sha=${SOURCE_SHA::7}
+          previous=$(git log "origin/${TARGET_BRANCH}" --format=%B \
+            | grep -m1 "^Sync-Source: ${SOURCE_BRANCH}@" | sed 's/.*@//' || true)
+
+          git commit -q -m "sync(${TARGET_RING}): mirror ${SOURCE_BRANCH}@${short_sha}" \
+            -m "Sync-Source: ${SOURCE_BRANCH}@${SOURCE_SHA}"
+          git push --force origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+          body="${RUNNER_TEMP}/sync-pr-body.md"
+          {
+            echo "Mirrors \`${SOURCE_BRANCH}\` (${SOURCE_RING}) onto \`${TARGET_BRANCH}\` (${TARGET_RING})."
+            echo
+            echo "## Source commits"
+            if [ -n "$previous" ] && git cat-file -e "${previous}^{commit}" 2>/dev/null; then
+              echo "Range \`${previous::7}..${short_sha}\`:"
+              echo
+              git log --no-merges --format='- %h %s' -n 50 "${previous}..${SOURCE_SHA}"
+            else
+              echo "No earlier sync found; mirroring \`${SOURCE_BRANCH}@${short_sha}\`."
+            fi
+            echo
+            echo "## Expected differences"
+            echo "By design, \`${TARGET_BRANCH}\` differs from \`${SOURCE_BRANCH}\` only in the \`_POWERBI_BASE\` default in \`function_app.py\` and the regenerated \`Deploy.zip\` and \`SourceCode.zip\` that embed it. Anything else in this diff comes from the source branch, or is a change on \`${TARGET_BRANCH}\` that the source branch does not have and this pull request would revert."
+            echo
+            echo '```'
+            git diff --stat "origin/${TARGET_BRANCH}" HEAD
+            echo '```'
+            echo
+            echo "## Review"
+            echo "A maintainer must review and merge this pull request, so each ring releases on its own schedule. The sync job already ran the metadata, packaging, ring-default and ACN contract checks. Updates the sync job pushes do not trigger CI; close and reopen this pull request to run it."
+            opposite=$(gh pr list --head "automation/sync-${TARGET_RING}-to-${SOURCE_RING}" --state open --json url --jq '.[0].url // empty')
+            if [ -n "$opposite" ]; then
+              echo
+              echo "**Warning:** a sync pull request in the other direction is also open (${opposite}). Merging both can revert changes; merge one, then let the workflow refresh the other."
+            fi
+          } > "$body"
+
+          title="sync: mirror ${SOURCE_BRANCH} to ${TARGET_BRANCH}"
+          existing=$(gh pr list --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file "$body"
+            echo "Updated pull request #${existing}."
+          elif ! gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$body" 2> "${RUNNER_TEMP}/pr-create.err"; then
+            cat "${RUNNER_TEMP}/pr-create.err" >&2
+            if ! grep -q "not permitted to create or approve pull requests" "${RUNNER_TEMP}/pr-create.err"; then
+              exit 1
+            fi
+            # The org blocks GITHUB_TOKEN from opening pull requests. Hand a
+            # one-click link to a maintainer instead of failing the run.
+            link=$(python - "$TARGET_BRANCH" "$SYNC_BRANCH" "$title" "$body" <<'PY'
+          import os
+          import sys
+          from urllib.parse import quote, urlencode
+
+          base, head, title, body_path = sys.argv[1:]
+          with open(body_path, encoding="utf-8") as f:
+              body = f.read()
+          query = {"quick_pull": "1", "title": title}
+          # Keep the URL well under browser and GitHub length limits.
+          if len(quote(body)) < 6000:
+              query["body"] = body
+          repo = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+          print(f"{repo}/compare/{base}...{head}?{urlencode(query, quote_via=quote)}")
+          PY
+            )
+            {
+              echo "## Open the sync pull request"
+              echo
+              echo "GitHub Actions cannot open pull requests in this organization. \`${SYNC_BRANCH}\` is pushed and validated."
+              echo
+              echo "**[Create the pull request](${link})**"
+              echo
+              echo "If the description is empty, paste this:"
+              echo
+              echo '````markdown'
+              cat "$body"
+              echo '````'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Sync pull request not opened::Open it from the run summary: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
