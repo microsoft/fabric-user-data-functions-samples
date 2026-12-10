@@ -13,11 +13,14 @@
 # branch it targets, finds no diff and closes any open sync pull request.
 #
 # Known limits:
-# 1. The repository setting "Allow GitHub Actions to create and approve pull
-#    requests" must be enabled, or `gh pr create` fails with a permissions error.
-# 2. Pull requests opened with GITHUB_TOKEN do not trigger pull_request
-#    workflows, so this job runs the same validations as CI before pushing.
-#    Close and reopen a sync pull request to run the normal CI on it.
+# 1. The organization does not allow GitHub Actions to create pull requests, so
+#    `gh pr create` is rejected. The job then passes with a warning and writes a
+#    prefilled "Create pull request" link to the run summary. A maintainer opens
+#    the sync pull request from that link. If the setting is ever allowed, the
+#    job opens the pull request itself with no change here.
+# 2. Pushes made with GITHUB_TOKEN do not trigger workflows, so this job runs
+#    the same validations as CI before pushing. When the job later force-pushes
+#    an open sync pull request, close and reopen it to run the normal CI again.
 # 3. The whole tree is copied, so a change that lands on the target ring while a
 #    sync pull request is open appears as a revert in the next sync pull request.
 #    The pull request body warns when sync pull requests are open in both
@@ -165,7 +168,7 @@ jobs:
             echo '```'
             echo
             echo "## Review"
-            echo "A maintainer must review and merge this pull request, so each ring releases on its own schedule. The sync job already ran the metadata, packaging, ring-default and ACN contract checks. Pull requests opened by GITHUB_TOKEN do not trigger CI; close and reopen this pull request to run it."
+            echo "A maintainer must review and merge this pull request, so each ring releases on its own schedule. The sync job already ran the metadata, packaging, ring-default and ACN contract checks. Updates the sync job pushes do not trigger CI; close and reopen this pull request to run it."
             opposite=$(gh pr list --head "automation/sync-${TARGET_RING}-to-${SOURCE_RING}" --state open --json url --jq '.[0].url // empty')
             if [ -n "$opposite" ]; then
               echo
@@ -178,6 +181,41 @@ jobs:
           if [ -n "$existing" ]; then
             gh pr edit "$existing" --title "$title" --body-file "$body"
             echo "Updated pull request #${existing}."
-          else
-            gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$body"
+          elif ! gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body-file "$body" 2> "${RUNNER_TEMP}/pr-create.err"; then
+            cat "${RUNNER_TEMP}/pr-create.err" >&2
+            if ! grep -q "not permitted to create or approve pull requests" "${RUNNER_TEMP}/pr-create.err"; then
+              exit 1
+            fi
+            # The org blocks GITHUB_TOKEN from opening pull requests. Hand a
+            # one-click link to a maintainer instead of failing the run.
+            link=$(python - "$TARGET_BRANCH" "$SYNC_BRANCH" "$title" "$body" <<'PY'
+          import os
+          import sys
+          from urllib.parse import quote, urlencode
+
+          base, head, title, body_path = sys.argv[1:]
+          with open(body_path, encoding="utf-8") as f:
+              body = f.read()
+          query = {"quick_pull": "1", "title": title}
+          # Keep the URL well under browser and GitHub length limits.
+          if len(quote(body)) < 6000:
+              query["body"] = body
+          repo = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+          print(f"{repo}/compare/{base}...{head}?{urlencode(query, quote_via=quote)}")
+          PY
+            )
+            {
+              echo "## Open the sync pull request"
+              echo
+              echo "GitHub Actions cannot open pull requests in this organization. \`${SYNC_BRANCH}\` is pushed and validated."
+              echo
+              echo "**[Create the pull request](${link})**"
+              echo
+              echo "If the description is empty, paste this:"
+              echo
+              echo '````markdown'
+              cat "$body"
+              echo '````'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Sync pull request not opened::Open it from the run summary: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           fi
