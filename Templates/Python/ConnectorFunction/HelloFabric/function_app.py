@@ -13,7 +13,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 udf = fn.UserDataFunctions()
 
@@ -498,18 +498,27 @@ _DATA_AGENT_METHODS = {
 }
 
 
-def _data_agent_endpoint(data):
-    for name in ("workspaceId", "itemId"):
-        if not isinstance(data.get(name), str) or not re.fullmatch(
-                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", data[name]):
-            raise _mcp_failure(400, "workspaceId and itemId must be GUIDs.")
+def _fabric_origin():
+    # The Fabric REST origin for POWERBI_API_BASE, or None when it is not a supported Power BI origin.
     try:
         parsed = urlparse(_POWERBI_BASE)
-    except ValueError as exc:
-        raise _mcp_failure(503, "POWERBI_API_BASE must use a supported Power BI HTTPS origin.") from exc
-    origin = _FABRIC_ORIGINS.get(f"{parsed.scheme}://{parsed.netloc}")
-    if (origin is None or not _mcp_header(_POWERBI_BASE, 2048)
-            or "\\" in _POWERBI_BASE or parsed.query or parsed.fragment):
+    except ValueError:
+        return None
+    if not _mcp_header(_POWERBI_BASE, 2048) or "\\" in _POWERBI_BASE or parsed.query or parsed.fragment:
+        return None
+    return _FABRIC_ORIGINS.get(f"{parsed.scheme}://{parsed.netloc}")
+
+
+def _is_fabric_item_id(value):
+    return isinstance(value, str) and re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value) is not None
+
+
+def _data_agent_endpoint(data):
+    if not all(_is_fabric_item_id(data.get(name)) for name in ("workspaceId", "itemId")):
+        raise _mcp_failure(400, "workspaceId and itemId must be GUIDs.")
+    origin = _fabric_origin()
+    if origin is None:
         raise _mcp_failure(503, "POWERBI_API_BASE must use a supported Power BI HTTPS origin.")
     return f"{origin}/v1/mcp/workspaces/{data['workspaceId']}/dataagents/{data['itemId']}/agent"
 
@@ -562,6 +571,282 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
     logging.warning("rayfin_data_agent_v1: invocation failed with HTTP %s", error.status)
     return fn.StreamResponse(iter([error.body]), status_code=error.status,
                              media_type=_JSON_MEDIA_TYPE, headers=error.headers)
+
+
+# ---------------------------------------------------------------------------
+# Fabric Dataflow Gen2 -- run a saved query (experimental)
+# ---------------------------------------------------------------------------
+# The backend injects the configured workspaceId and itemId next to the
+# caller's queryName and nothing else is accepted, so callers can only run
+# queries saved in the Dataflow (no customMashupDocument). The Arrow result is
+# relayed without decoding; the SDK checks that the stream is complete and
+# reports query errors carried in its "PQ Arrow Metadata" column.
+# pq-arrow-version=1 is pinned: version 2 loses decimal and timestamp precision
+# and does not support on-premises gateways.
+# Every failure before the stream starts is returned through _error_response,
+# because FuncSet replaces non-2xx results with a bodiless 500.
+_DATAFLOW_ACCEPT = _ARROW_MEDIA_TYPE + ";pq-arrow-version=1"
+_DATAFLOW_INPUT_FIELDS = frozenset({"queryName", "workspaceId", "itemId"})
+_DATAFLOW_MAX_QUERY_NAME_LENGTH = 256
+# Dataflow queries are limited to 230 seconds; UDF stops at 240 seconds. The
+# deadline covers the request, operation polling and the relayed body.
+_DATAFLOW_TIMEOUT_SECONDS = 230
+_DATAFLOW_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+_DATAFLOW_MAX_ERROR_BYTES = 64 * 1024
+_DATAFLOW_DEFAULT_RETRY_AFTER_SECONDS = 2
+_DATAFLOW_MAX_RETRY_AFTER_SECONDS = 30
+_DATAFLOW_PENDING_STATUSES = frozenset({"NotStarted", "Running"})
+_DATAFLOW_FAILED_STATUSES = frozenset({"Failed", "Cancelled", "Canceled"})
+
+
+class _DataflowError(Exception):
+    def __init__(self, message: str, code: str, category: str, details: str):
+        super().__init__(message)
+        self.message, self.code, self.category, self.details = message, code, category, details
+
+
+def _dataflow_invalid_input(message):
+    return _DataflowError(message, "DATAFLOW_INVALID_INPUT", "query", "400")
+
+
+def _dataflow_invalid_response(message):
+    return _DataflowError(message, "DATAFLOW_INVALID_RESPONSE", "api", "502")
+
+
+def _dataflow_request(payload):
+    if not isinstance(payload, dict):
+        raise _dataflow_invalid_input("payload must be an object.")
+    if payload.get("operation") != "executeQuery":
+        raise _dataflow_invalid_input("operation must be executeQuery.")
+    data = payload.get("input")
+    if not isinstance(data, dict):
+        raise _dataflow_invalid_input("input must be an object.")
+    unexpected = sorted(name for name in data if name not in _DATAFLOW_INPUT_FIELDS)
+    if unexpected:
+        field = f"input.{unexpected[0]}" if _eventhouse_is_identifier(unexpected[0]) else "An input field"
+        raise _dataflow_invalid_input(
+            f"{field} is not supported; input accepts only queryName, workspaceId and itemId.")
+    query_name = data.get("queryName")
+    if not isinstance(query_name, str) or not query_name:
+        raise _dataflow_invalid_input("input.queryName must be a non-empty string.")
+    if _eventhouse_length(query_name) > _DATAFLOW_MAX_QUERY_NAME_LENGTH:
+        raise _dataflow_invalid_input("input.queryName must be at most 256 characters.")
+    if _eventhouse_has_control(query_name):
+        raise _dataflow_invalid_input("input.queryName must not contain control characters.")
+    for name in ("workspaceId", "itemId"):
+        if not _is_fabric_item_id(data.get(name)):
+            raise _dataflow_invalid_input(f"input.{name} must be a GUID.")
+    origin = _fabric_origin()
+    if origin is None:
+        raise _DataflowError("POWERBI_API_BASE must use a supported Power BI HTTPS origin.",
+                             "DATAFLOW_UNSUPPORTED_ENVIRONMENT", "unknown", "503")
+    endpoint = f"{origin}/v1/workspaces/{data['workspaceId']}/dataflows/{data['itemId']}/executeQuery"
+    return origin, endpoint, query_name
+
+
+def _dataflow_header(value, limit):
+    # Printable ASCII; unlike _mcp_header, spaces are allowed.
+    return isinstance(value, str) and 0 < len(value) <= limit and all(0x20 <= ord(c) <= 0x7E for c in value)
+
+
+def _dataflow_retry_after(value):
+    if value is None:
+        return _DATAFLOW_DEFAULT_RETRY_AFTER_SECONDS
+    if not (isinstance(value, str) and value.isascii() and value.isdigit()):
+        raise _dataflow_invalid_response("Dataflow returned an invalid Retry-After header.")
+    seconds = int(value) if len(value) <= 9 else _DATAFLOW_MAX_RETRY_AFTER_SECONDS
+    return min(seconds, _DATAFLOW_MAX_RETRY_AFTER_SECONDS)
+
+
+def _dataflow_operation_url(origin, endpoint, location):
+    # The token may only follow an operation URL under /v1/ on the Fabric origin it was issued for.
+    if _mcp_header(location, 2048) and "\\" not in location and "#" not in location:
+        try:
+            url = urlsplit(urljoin(endpoint, location))
+        except ValueError:
+            url = None
+        if (url is not None and f"{url.scheme}://{url.netloc}" == origin
+                and url.path.startswith("/v1/") and not {".", ".."} & set(url.path.split("/"))):
+            return url
+    raise _dataflow_invalid_response("Dataflow returned an untrusted operation location.")
+
+
+async def _dataflow_read(response, limit):
+    body = bytearray()
+    async for chunk in response.content.iter_any():
+        body.extend(chunk)
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+async def _dataflow_json(response):
+    body = await _dataflow_read(response, _DATAFLOW_MAX_ERROR_BYTES)
+    try:
+        return None if not body else json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _dataflow_fabric_error(document, fallback):
+    # Message and errorCode from a Fabric ErrorResponse, with its request ID for support cases.
+    fields = document if isinstance(document, dict) else {}
+    message, code, request_id = fields.get("message"), fields.get("errorCode"), fields.get("requestId")
+    if not isinstance(message, str) or not message.strip():
+        message = fallback
+    elif len(message) > _MAX_ERROR_MESSAGE_LENGTH:
+        message = message[:_MAX_ERROR_MESSAGE_LENGTH] + "..."
+    if _is_fabric_item_id(request_id):
+        message += f" (request ID {request_id})"
+    return message, code if _dataflow_header(code, 128) else None
+
+
+async def _dataflow_operation_state(response):
+    state = await _dataflow_json(response)
+    if not isinstance(state, dict) or not _dataflow_header(state.get("status"), 64):
+        raise _dataflow_invalid_response("Dataflow returned an invalid operation status.")
+    return state
+
+
+def _dataflow_operation_failure(state):
+    status = state["status"]
+    if status not in _DATAFLOW_FAILED_STATUSES:
+        return _dataflow_invalid_response(f"Dataflow returned an unexpected operation status '{status}'.")
+    summary = f"The Dataflow query operation ended with status {status}"
+    message, _ = _dataflow_fabric_error(state.get("error"), "no error details were returned.")
+    return _DataflowError(f"{summary}: {message}", "DATAFLOW_QUERY_FAILED", "api", "502")
+
+
+async def _dataflow_upstream_error(response):
+    # Only the error result survives FuncSet, so Retry-After and isRetriable are
+    # lost: a 429 surfaces as a BadRequest with a throttling message.
+    status = response.status
+    fallback = ("Fabric throttled the Dataflow request; retry later." if status == 429
+                else f"The Dataflow request failed with HTTP {status}.")
+    message, code = _dataflow_fabric_error(await _dataflow_json(response), fallback)
+    return _DataflowError(message, code or f"Http{status}", "api", str(status))
+
+
+async def _dataflow_relay(session, origin, endpoint, query_name, headers):
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + _DATAFLOW_TIMEOUT_SECONDS
+    response = None
+
+    def remaining():
+        seconds = deadline - loop.time()
+        if seconds <= 0:
+            raise asyncio.TimeoutError()
+        return seconds
+
+    async def send(method, url, request_headers, **kwargs):
+        nonlocal response
+        if response is not None:
+            response.release()
+            response = None
+        response = await session.request(
+            method, url, headers=request_headers, allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=remaining(), sock_connect=30), **kwargs,
+        )
+
+    async def close():
+        if response is not None:
+            response.release()
+        await session.close()
+
+    try:
+        await send("POST", endpoint, headers, json={"queryName": query_name})
+        if response.status == 202:
+            operation = _dataflow_operation_url(origin, endpoint, response.headers.get("Location"))
+            get_headers = {name: value for name, value in headers.items() if name != "Content-Type"}
+            while True:
+                delay = _dataflow_retry_after(response.headers.get("Retry-After"))
+                if delay >= remaining():
+                    raise asyncio.TimeoutError()
+                await asyncio.sleep(delay)
+                await send("GET", operation.geturl(), {**get_headers, "Accept": _JSON_MEDIA_TYPE})
+                if not 200 <= response.status < 300:
+                    break
+                state = await _dataflow_operation_state(response)
+                if state["status"] in _DATAFLOW_PENDING_STATUSES:
+                    continue
+                if state["status"] != "Succeeded":
+                    raise _dataflow_operation_failure(state)
+                result = operation._replace(path=operation.path.rstrip("/") + "/result")
+                await send("GET", result.geturl(), get_headers)
+                break
+        if response.status != 200:
+            if 300 <= response.status < 400:
+                raise _dataflow_invalid_response("Dataflow redirects are not supported.")
+            if response.status < 300:
+                raise _dataflow_invalid_response(f"Dataflow returned an unexpected HTTP {response.status} response.")
+            raise await _dataflow_upstream_error(response)
+        if response.headers.get("Content-Type", "").split(";")[0].strip().lower() != _ARROW_MEDIA_TYPE:
+            raise _dataflow_invalid_response("Dataflow did not return an Arrow stream.")
+    except BaseException:
+        await close()
+        raise
+
+    async def relay():
+        relayed = 0
+        try:
+            async with asyncio.timeout(max(0, deadline - loop.time())):
+                async for chunk in response.content.iter_any():
+                    relayed += len(chunk)
+                    if relayed > _DATAFLOW_MAX_RESPONSE_BYTES:
+                        # Headers are already sent, so abort: the caller sees an incomplete Arrow stream.
+                        logging.warning("rayfin_dataflow_v1: response exceeded the 64 MiB limit.")
+                        raise RuntimeError("Dataflow response exceeded the 64 MiB limit.")
+                    yield chunk
+            logging.info("rayfin_dataflow_v1: relayed %s bytes in %.1f s", relayed, loop.time() - started)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            logging.warning("rayfin_dataflow_v1: response stream failed.")
+            raise
+        finally:
+            await close()
+
+    return fn.StreamResponse(relay(), media_type=_ARROW_MEDIA_TYPE)
+
+
+@udf.generic_connection(argName="fabricClient", audienceType="Fabric")
+@udf.streaming_function()
+async def rayfin_dataflow_v1(payload: dict, fabricClient: fn.FabricItem) -> fn.StreamResponse:
+    logging.info("rayfin_dataflow_v1: invocation started")
+    try:
+        origin, endpoint, query_name = _dataflow_request(payload)
+        access_token = fabricClient.get_access_token().get_token().token
+        if not _mcp_header(access_token, 65536):
+            raise _DataflowError("The Fabric connection did not provide an access token.",
+                                 "DATAFLOW_UNAUTHORIZED", "unknown", "401")
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": _JSON_MEDIA_TYPE,
+            "Accept": _DATAFLOW_ACCEPT,
+            "x-ms-client-request-id": str(uuid.uuid4()),
+        }
+        shared = await _get_session()
+        # The relay owns this session until response consumption or cancellation.
+        session = aiohttp.ClientSession(connector=shared.connector, connector_owner=False,
+                                        cookie_jar=aiohttp.DummyCookieJar())
+        return await _dataflow_relay(session, origin, endpoint, query_name, headers)
+    except _DataflowError as exc:
+        error = exc
+    except asyncio.TimeoutError:
+        error = _DataflowError(f"The Dataflow query did not finish within {_DATAFLOW_TIMEOUT_SECONDS} seconds.",
+                               "Timeout", "network", "504")
+    except aiohttp.ClientError:
+        error = _DataflowError("The Dataflow endpoint could not be reached. Try again later.",
+                               "DATAFLOW_UNREACHABLE", "network", "502")
+    except asyncio.CancelledError:
+        logging.info("rayfin_dataflow_v1: invocation cancelled")
+        raise
+    except Exception as exc:
+        # Type name only: the message could carry request details.
+        logging.error("rayfin_dataflow_v1: invocation failed unexpectedly: %s", type(exc).__name__)
+        return _error_response("The Dataflow request failed unexpectedly.", "InternalError", "unknown",
+                               type(exc).__name__)
+    logging.warning("rayfin_dataflow_v1: invocation failed with %s (%s)", error.code, error.details)
+    return _error_response(error.message, error.code, error.category, error.details)
 
 
 # ---------------------------------------------------------------------------
