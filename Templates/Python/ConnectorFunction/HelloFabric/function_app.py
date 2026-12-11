@@ -309,6 +309,11 @@ async def rayfin_fabriciq_mcp_v1(
 
 @udf.streaming_function()
 async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.StreamResponse:
+    """Forward positive integer resultSetRowCountLimit on public and internal queries.
+
+    Omitted or unusable limits are ignored, matching the SDK input contract.
+    Arrow bytes and upstream overflow/truncation behavior are relayed unchanged.
+    """
     input_data = payload.get("input", {})
 
     dataset_id = input_data.get("itemId")
@@ -334,6 +339,9 @@ async def rayfin_semantic_model_v1(payload: dict, accesstoken: str) -> fn.Stream
     else:
         url = f"{_POWERBI_BASE}/datasets/{dataset_id}/executeDaxQueries"
     body = {"query": dax_query}
+    row_limit = input_data.get("resultSetRowCountLimit")
+    if type(row_limit) is int and row_limit > 0:
+        body["resultSetRowCountLimit"] = row_limit
 
     session = await _get_session()
 
