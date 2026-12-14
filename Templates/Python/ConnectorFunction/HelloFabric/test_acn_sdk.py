@@ -35,6 +35,8 @@ INPUT = {
     "item": {"Title": "test"}, "request": {"title": "test", "assignments": "u"},
     "top": 3, "skip": 0, "maxFileCount": 5, "overwrite": False,
     "fetchOnlyUnread": False, "isSearchTermRequired": False,
+    "cluster": "https://help.kusto.windows.net", "db": "Samples", "csl": ".show tables",
+    "chartType": "Pie Chart",
 }
 
 
