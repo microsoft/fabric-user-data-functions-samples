@@ -95,6 +95,46 @@ def _validate_telemetry_timespan(value: object) -> Optional[str]:
     return value
 
 
+async def _fetch_managed_identity_token(resource: str) -> tuple[str, float]:
+    """Gets a token for this function's system-assigned managed identity.
+
+    Calls the Functions identity endpoint directly, so the template does not
+    need azure-identity and its msal/cryptography dependencies.
+    """
+    identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
+    identity_header = os.environ.get("IDENTITY_HEADER")
+    if not identity_endpoint or not identity_header:
+        raise RuntimeError("Managed identity is unavailable")
+
+    session = await _get_session()
+    response = await session.get(
+        identity_endpoint,
+        params={
+            "resource": resource,
+            "api-version": "2019-08-01",
+        },
+        headers={"X-IDENTITY-HEADER": identity_header},
+    )
+    try:
+        if response.status != 200:
+            await response.read()
+            raise RuntimeError("Managed identity token acquisition failed")
+        token_response = await response.json()
+    finally:
+        response.release()
+
+    if not isinstance(token_response, dict):
+        raise RuntimeError("Managed identity returned an invalid token")
+    access_token = token_response.get("access_token")
+    try:
+        expires_on = float(token_response.get("expires_on", 0))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Managed identity returned an invalid token") from exc
+    if not access_token or expires_on <= time.time():
+        raise RuntimeError("Managed identity returned an invalid token")
+    return access_token, expires_on
+
+
 async def _get_telemetry_access_token() -> str:
     global _telemetry_token, _telemetry_token_expires_at
 
@@ -107,38 +147,7 @@ async def _get_telemetry_access_token() -> str:
         if _telemetry_token and now < _telemetry_token_expires_at - 60:
             return _telemetry_token
 
-        identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
-        identity_header = os.environ.get("IDENTITY_HEADER")
-        if not identity_endpoint or not identity_header:
-            raise RuntimeError("Managed identity is unavailable")
-
-        session = await _get_session()
-        response = await session.get(
-            identity_endpoint,
-            params={
-                "resource": _LOG_ANALYTICS_RESOURCE,
-                "api-version": "2019-08-01",
-            },
-            headers={"X-IDENTITY-HEADER": identity_header},
-        )
-        try:
-            if response.status != 200:
-                await response.read()
-                raise RuntimeError("Managed identity token acquisition failed")
-            token_response = await response.json()
-        finally:
-            response.release()
-
-        if not isinstance(token_response, dict):
-            raise RuntimeError("Managed identity returned an invalid token")
-        access_token = token_response.get("access_token")
-        try:
-            expires_on = float(token_response.get("expires_on", 0))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("Managed identity returned an invalid token") from exc
-        if not access_token or expires_on <= now:
-            raise RuntimeError("Managed identity returned an invalid token")
-
+        access_token, expires_on = await _fetch_managed_identity_token(_LOG_ANALYTICS_RESOURCE)
         _telemetry_token = access_token
         _telemetry_token_expires_at = expires_on
         return access_token
@@ -1232,8 +1241,7 @@ _ACN_CONNECTORS = {
 # poll is bounded so it ends before the function's own execution limit.
 _ACN_LRO_TIMEOUT_SECONDS = 230
 # Keyed by (slug, connectionRuntimeUrl). Deliberately never closed: each client
-# owns an aiohttp pool and a credential, and rebuilding both per invocation
-# would cost a handshake and an IMDS probe.
+# owns an aiohttp pool, and rebuilding it per invocation would cost a handshake.
 _acn_clients: dict = {}
 _acn_clients_lock = asyncio.Lock()
 
@@ -1249,16 +1257,59 @@ class _AcnAccessTokenCredential:
         return AccessToken(self.token, int(time.time()) + 300)
 
 
+class _AcnManagedIdentityCredential:
+    """Async credential for this function's managed identity, shared by every cached client."""
+
+    def __init__(self):
+        self._tokens: dict = {}
+        self._lock = asyncio.Lock()
+
+    def _cached(self, resource: str):
+        token = self._tokens.get(resource)
+        if token is not None and time.time() < token.expires_on - 300:
+            return token
+        return None
+
+    async def get_token(self, *scopes, **kwargs):
+        from azure.core.credentials import AccessToken
+        from azure.core.exceptions import ClientAuthenticationError
+
+        if len(scopes) != 1:
+            raise ValueError("Managed identity supports exactly one scope")
+        resource = scopes[0].removesuffix("/.default")
+        token = self._cached(resource)
+        if token is not None:
+            return token
+
+        async with self._lock:
+            token = self._cached(resource)
+            if token is not None:
+                return token
+            try:
+                access_token, expires_on = await _fetch_managed_identity_token(resource)
+            except RuntimeError as exc:
+                raise ClientAuthenticationError(str(exc)) from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # Keeps identity endpoint failures out of _call_acn's
+                # connector-unreachable mapping, as DefaultAzureCredential did.
+                raise ClientAuthenticationError("Managed identity token acquisition failed") from exc
+            token = AccessToken(access_token, int(expires_on))
+            self._tokens[resource] = token
+            return token
+
+
+_acn_managed_identity = _AcnManagedIdentityCredential()
+
+
 def _new_acn_client(slug: str, connectionRuntimeUrl: str, credential=None):
     # Deferred so a missing module fails this connector alone, not every
     # function in the app at import time (requirements.txt is generated by Fabric).
     import importlib
-    from azure.identity.aio import DefaultAzureCredential
 
     moduleName, className = _ACN_CONNECTORS[slug]
     clientClass = getattr(importlib.import_module(moduleName), className)
     if credential is None:
-        credential = DefaultAzureCredential()
+        credential = _acn_managed_identity
     return clientClass(connectionRuntimeUrl, credential)
 
 

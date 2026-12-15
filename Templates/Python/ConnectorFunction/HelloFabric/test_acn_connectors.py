@@ -7,13 +7,17 @@ for the Azure Core credential and paging contracts.
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import zipfile
+from aiohttp import ClientConnectionError
 import azure.connectors
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import ClientAuthenticationError
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME_URL = "https://example.azure-apim.net/apim/x/11111111111111111111111111111111"
@@ -569,6 +573,78 @@ class AcnAdapterTests(unittest.TestCase):
                 self.assertEqual(zf.read("function_app.py"), source)
                 packed = json.loads(zf.read("fabric_lib/functions.metadata"))
                 self.assertEqual(packed, metadata)
+
+
+class _IdentityResponse:
+    def __init__(self, status=200, body=None):
+        self.status, self.body, self.released = status, body, False
+
+    async def read(self):
+        return b""
+
+    async def json(self):
+        return self.body
+
+    def release(self):
+        self.released = True
+
+
+class AcnManagedIdentityCredentialTests(unittest.IsolatedAsyncioTestCase):
+    SCOPE = "https://apihub.azure.com/.default"
+
+    def setUp(self):
+        self.response = _IdentityResponse(body={"access_token": "mi-token", "expires_on": "4102444800"})
+        self.session = types.SimpleNamespace(get=AsyncMock(return_value=self.response))
+        self.credential = app._AcnManagedIdentityCredential()
+        for patcher in (
+            patch.object(app, "_get_session", AsyncMock(return_value=self.session)),
+            patch.dict(os.environ, {
+                "IDENTITY_ENDPOINT": "http://127.0.0.1:41741/MSI/token",
+                "IDENTITY_HEADER": "identity-header",
+            }),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_gets_and_caches_the_function_identity_token(self):
+        first = await self.credential.get_token(self.SCOPE)
+        second = await self.credential.get_token(self.SCOPE)
+        self.assertEqual((first.token, first.expires_on), ("mi-token", 4102444800))
+        self.assertIs(second, first)
+        self.assertTrue(self.response.released)
+        self.session.get.assert_awaited_once_with(
+            "http://127.0.0.1:41741/MSI/token",
+            params={"resource": "https://apihub.azure.com", "api-version": "2019-08-01"},
+            headers={"X-IDENTITY-HEADER": "identity-header"},
+        )
+
+    async def test_refreshes_five_minutes_before_expiry(self):
+        for expires_on, fetches in ((1301, 0), (1300, 1)):
+            with self.subTest(expires_on=expires_on):
+                self.session.get.reset_mock()
+                self.credential._tokens["https://apihub.azure.com"] = AccessToken("old", expires_on)
+                with patch.object(app.time, "time", return_value=1000):
+                    token = await self.credential.get_token(self.SCOPE)
+                self.assertEqual(self.session.get.await_count, fetches)
+                self.assertEqual(token.token, "mi-token" if fetches else "old")
+
+    async def test_identity_failures_are_authentication_errors(self):
+        cases = (
+            ("unavailable", {"IDENTITY_ENDPOINT": ""}, None),
+            ("status", {}, _IdentityResponse(status=500)),
+            ("invalid token", {}, _IdentityResponse(body={"access_token": "t", "expires_on": "bad"})),
+            ("transport", {}, ClientConnectionError("leaks http://127.0.0.1:41741/MSI/token")),
+        )
+        for name, env, outcome in cases:
+            with self.subTest(name), patch.dict(os.environ, env):
+                if isinstance(outcome, Exception):
+                    self.session.get.side_effect = outcome
+                elif outcome is not None:
+                    self.session.get.return_value = outcome
+                with self.assertRaises(ClientAuthenticationError) as caught:
+                    await self.credential.get_token(self.SCOPE)
+                self.assertNotIn("127.0.0.1", str(caught.exception))
+                self.assertEqual(self.credential._tokens, {})
 
 
 if __name__ == "__main__":
