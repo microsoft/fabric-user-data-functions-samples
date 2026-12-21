@@ -1,6 +1,6 @@
 """Run with python -B test_acn_connectors.py.
 
-Exercises the shared ACN adapter against fake clients. Install azure-connectors==1.0.0
+Exercises the shared ACN adapter against fake clients. Install azure-connectors==1.1.0
 for the Azure Core credential and paging contracts.
 """
 

@@ -13,7 +13,7 @@ assert that the 200 path:
     request header.
 
 Run directly (`python3 test_function_app.py`) or under pytest. Requires
-aiohttp and azure-connectors==1.0.0.
+aiohttp and azure-connectors==1.1.0.
 """
 
 import asyncio

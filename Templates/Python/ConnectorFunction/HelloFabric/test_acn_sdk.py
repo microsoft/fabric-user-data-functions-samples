@@ -1,4 +1,4 @@
-"""Contract regressions using the released azure-connectors==1.0.0 clients.
+"""Contract regressions using the released azure-connectors==1.1.0 clients.
 
 Run with python -B -m unittest discover -s . -p "test_acn*.py".
 Only Fabric bindings and the HTTP send boundary are replaced; generated SDK
