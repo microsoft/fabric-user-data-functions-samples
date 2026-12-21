@@ -13,7 +13,7 @@ assert that the 200 path:
     request header.
 
 Run directly (`python3 test_function_app.py`) or under pytest. Requires
-aiohttp and azure-connectors==1.0.0.
+aiohttp and azure-connectors==1.1.0.
 """
 
 import asyncio
@@ -311,8 +311,7 @@ async def _check_o365_without_token_uses_cached_msi_client():
     assert r1.status_code == 200 and r2.status_code == 200
     assert len(_FakeO365Client.instances) == 1, "MSI client must be cached"
     client = _FakeO365Client.instances[0]
-    from azure.identity.aio import DefaultAzureCredential
-    assert isinstance(client.credential, DefaultAzureCredential)
+    assert client.credential is mod._acn_managed_identity, "MSI client uses the shared managed identity"
     assert client.closed is False, "cached MSI client must not be closed"
 
 
