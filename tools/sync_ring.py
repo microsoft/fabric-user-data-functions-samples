@@ -7,10 +7,12 @@ default in this line of ``function_app.py``:
 
     _POWERBI_BASE = os.environ.get("POWERBI_API_BASE", "<ring default>")
 
-plus ``Deploy.zip`` and ``SourceCode.zip``, which embed ``function_app.py``.
+plus ``Deploy.zip`` and ``SourceCode.zip``, which embed ``function_app.py``, and
+each prebuilt ``Python-<version>/Deploy.zip``, which embeds it and its bytecode.
 The ``Sync ring branches`` workflow (.github/workflows/sync-rings.yml) copies one
 ring branch's tree onto the other and runs ``--ring`` to restore the target
-ring's default.
+ring's default. Run ``--ring`` with each prebuilt package's Python version too,
+so its bytecode is compiled for the new default.
 
 Usage:
     python tools/sync_ring.py --ring <v1|daily>            # set the default, then run tools/repack.py
@@ -134,7 +136,7 @@ def prefer_equivalent(current: bytes, baseline: bytes | None) -> bytes:
 
 def restore_equivalent_archives(ref: str, template: Path = TEMPLATE) -> list[str]:
     restored = []
-    for archive in sorted(template.glob("*.zip")):
+    for archive in sorted([*template.glob("*.zip"), *template.glob("Python-*/Deploy.zip")]):
         rel = archive.relative_to(REPO_ROOT).as_posix()
         shown = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=REPO_ROOT, capture_output=True)
         current = archive.read_bytes()
