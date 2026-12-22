@@ -1,0 +1,136 @@
+# Rebuilds what the ConnectorFunction template derives from its sources and
+# commits the result to the pull request, so a template change and its packages
+# land together:
+#
+# 1. Python-<version>/dependencies.zip and manifest.json, when the requirements in
+#    SourceCode.zip, _ACN_CONNECTORS in function_app.py or the connector wheel in
+#    wheels/ no longer match manifest.json. tools/build_connector_layer.py builds
+#    them in the Azure Functions image for that Python version, so native
+#    libraries and bytecode match the Functions host.
+# 2. functions.metadata, Deploy.zip, SourceCode.zip and each
+#    Python-<version>/Deploy.zip, with tools/repack.py under every prebuilt Python
+#    version so function_app.py's bytecode is compiled for it.
+#
+# Known limits:
+# 1. Only branches of this repository can be pushed to, so pull requests from
+#    forks are skipped. Run the tools locally and commit the result instead.
+# 2. Pushes made with GITHUB_TOKEN do not trigger workflows, so this job runs the
+#    validations before pushing and then starts the validation workflows for the
+#    new commit (workflow_dispatch runs are allowed), which report their checks on
+#    the pull request.
+# 3. A rebuilt layer installs the newest versions the requirements allow, so
+#    dependencies the template does not pin can move between rebuilds. Review
+#    the installed versions in manifest.json.
+name: Build connector packages
+
+on:
+  pull_request:
+    branches:
+      - 'connector-*'
+    paths:
+      - 'Templates/Python/ConnectorFunction/**'
+      - 'tools/build_connector_layer.py'
+      - 'tools/repack.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-connector-packages-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'microsoft/fabric-user-data-functions-samples' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+      TEMPLATE: Templates/Python/ConnectorFunction/HelloFabric
+      GH_TOKEN: ${{ github.token }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.BRANCH }}
+
+      - name: List the prebuilt Python versions
+        id: versions
+        run: |
+          set -euo pipefail
+          versions=$(find "$TEMPLATE" -mindepth 1 -maxdepth 1 -type d -name 'Python-*' -printf '%f\n' \
+            | sed 's/^Python-//' | sort -V | tr '\n' ' ')
+          echo "list=${versions}" >> "$GITHUB_OUTPUT"
+          # setup-python installs every listed version; the last one becomes `python`.
+          {
+            echo 'setup<<EOF'
+            for version in $versions; do echo "$version"; done
+            echo '3.12'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ steps.versions.outputs.setup }}
+
+      - name: Rebuild stale dependency layers
+        env:
+          VERSIONS: ${{ steps.versions.outputs.list }}
+        run: |
+          set -euo pipefail
+          for version in $VERSIONS; do
+            if python tools/build_connector_layer.py check --python-version "$version"; then
+              continue
+            fi
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+              "mcr.microsoft.com/azure-functions/python:4-python${version}" \
+              "python${version}" -B tools/build_connector_layer.py build \
+                --python-version "$version" --built-by "$RUN_URL"
+          done
+
+      - name: Repack the template
+        env:
+          VERSIONS: ${{ steps.versions.outputs.list }}
+        run: |
+          set -euo pipefail
+          for version in $VERSIONS; do
+            "python${version}" tools/repack.py
+          done
+          python tools/repack.py
+
+      - name: Validate
+        env:
+          VERSIONS: ${{ steps.versions.outputs.list }}
+        run: |
+          set -euo pipefail
+          python tools/build_connector_layer.py check
+          for version in $VERSIONS; do
+            "python${version}" tools/build_connector_layer.py verify --python-version "$version"
+          done
+          python tools/repack.py --check
+          python .github/scripts/check_function_metadata.py
+          python .github/scripts/check_zip_permissions.py
+
+      - name: Commit to the pull request
+        run: |
+          set -euo pipefail
+          git add -A "$TEMPLATE"
+          if git diff --cached --quiet; then
+            echo "The connector packages already match the template." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Rebuild the connector template packages" -m "Built by ${RUN_URL}."
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          for workflow in validate-function-metadata.yml validate-zips.yml; do
+            gh workflow run "$workflow" --ref "$BRANCH" \
+              || echo "::warning::Could not start ${workflow}; close and reopen the pull request to run its checks."
+          done
+          echo "Pushed $(git rev-parse --short HEAD) to ${BRANCH} and started the validation workflows for it." \
+            >> "$GITHUB_STEP_SUMMARY"

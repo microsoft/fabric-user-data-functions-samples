@@ -3,7 +3,8 @@
 #
 # A push to either ring branch copies that branch's tree onto the other ring
 # branch, restores the target ring's _POWERBI_BASE default with
-# tools/sync_ring.py (which also regenerates Deploy.zip and SourceCode.zip),
+# tools/sync_ring.py (which also regenerates Deploy.zip, SourceCode.zip and each
+# prebuilt Python-<version>/Deploy.zip, under that Python version),
 # validates the result and opens or updates a pull request from
 # automation/sync-<source-ring>-to-<target-ring>. A maintainer reviews and
 # merges it, so each ring still releases on its own schedule.
@@ -56,9 +57,23 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+      - name: List the prebuilt Python versions
+        id: versions
+        run: |
+          set -euo pipefail
+          versions=$(find Templates/Python/ConnectorFunction/HelloFabric -mindepth 1 -maxdepth 1 -type d -name 'Python-*' \
+            -printf '%f\n' | sed 's/^Python-//' | sort -V | tr '\n' ' ')
+          echo "list=${versions}" >> "$GITHUB_OUTPUT"
+          # setup-python installs every listed version; the last one becomes `python`.
+          {
+            echo 'setup<<EOF'
+            for version in $versions; do echo "$version"; done
+            echo '3.12'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: '3.12'
+          python-version: ${{ steps.versions.outputs.setup }}
 
       - name: Plan the sync
         id: plan
@@ -70,6 +85,7 @@ jobs:
           SOURCE_RING: ${{ steps.plan.outputs.source_ring }}
           TARGET_RING: ${{ steps.plan.outputs.target_ring }}
           TARGET_BRANCH: ${{ steps.plan.outputs.target_branch }}
+          VERSIONS: ${{ steps.versions.outputs.list }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -84,6 +100,10 @@ jobs:
           # Replace the whole tree so additions, edits and deletions all propagate.
           git rm -rq .
           git checkout "$source_sha" -- .
+          # Each prebuilt package's Python version compiles its function_app.py bytecode.
+          for version in $VERSIONS; do
+            "python${version}" tools/sync_ring.py --ring "$TARGET_RING" --baseline-ref "origin/${TARGET_BRANCH}"
+          done
           python tools/sync_ring.py --ring "$TARGET_RING" --baseline-ref "origin/${TARGET_BRANCH}"
           git add -A
 
@@ -123,10 +143,11 @@ jobs:
           set -euo pipefail
           python .github/scripts/check_function_metadata.py
           python tools/repack.py --check
+          python tools/build_connector_layer.py check
           python tools/sync_ring.py --check --branch "$TARGET_BRANCH"
           python -B -m unittest discover -s tools -p "test_*.py"
           python .github/scripts/check_zip_permissions.py
-          python -m pip install azure-connectors==1.0.0
+          python -m pip install "$(python tools/build_connector_layer.py requirement azure-connectors)"
           python -B -m unittest discover -s Templates/Python/ConnectorFunction/HelloFabric -p "test_acn*.py"
 
       - name: Open or update the sync pull request

@@ -17,6 +17,17 @@ replaces ``function_app.py`` and ``functions.metadata`` with the current
 sources, and writes every member with fixed attributes (timestamp, Unix mode,
 deflate). Rerunning it on unchanged sources leaves every file untouched.
 
+A template can also hold prebuilt packages, one ``Python-<version>/`` folder per
+Python version, whose ``dependencies.zip`` and ``manifest.json`` come from
+``tools/build_connector_layer.py``. For each, this tool writes
+``Python-<version>/Deploy.zip``: the ``SourceCode.zip`` scaffold without
+``requirements.txt`` (nothing installs it), the current ``function_app.py`` with
+its checked-hash bytecode, ``functions.metadata`` and the layer. The bytecode is
+compiled only when the running Python matches the folder; otherwise the
+committed one is kept while it still matches ``function_app.py``. When it does
+not, writing skips that ``Deploy.zip`` and ``--check`` reports it, so run the
+tool again with that Python version.
+
 Usage:
     python tools/repack.py [template_dir ...]          # regenerate in place
     python tools/repack.py --check [template_dir ...]  # fail if anything is stale
@@ -34,12 +45,17 @@ Fabric-generated functions.metadata) before relying on it.
 """
 from __future__ import annotations
 
+import _imp
 import argparse
 import ast
+import importlib.util
 import io
 import json
 import posixpath
+import py_compile
+import re
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -47,6 +63,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_FILE = "function_app.py"
 METADATA_FILE = "functions.metadata"
 METADATA_MEMBER = "fabric_lib/" + METADATA_FILE
+REQUIREMENTS_FILE = "requirements.txt"
+SCAFFOLD_ARCHIVE = "SourceCode.zip"
+PREBUILT_ARCHIVE = "Deploy.zip"
+LAYER_FOLDER = re.compile(r"Python-(\d+)\.(\d+)")
+DEPENDENCIES_ZIP = "dependencies.zip"
+MANIFEST_FILE = "manifest.json"
+RUNTIME_SCRIPT = "/home/site/wwwroot/" + SCRIPT_FILE
+# PEP 552 flags: hash-based, checked against the source on import, so a stale copy is recompiled, never run.
+CHECKED_HASH_FLAGS = 0b11
 
 # Every member is stamped with the timestamp the committed archives already use,
 # so repacking never churns bytes just because the clock moved.
@@ -252,6 +277,103 @@ def _zip_signature(data: bytes) -> list[tuple]:
         ]
 
 
+# --- prebuilt packages ------------------------------------------------------------
+
+
+class NeedsPython(Exception):
+    """The function_app.py bytecode of a prebuilt package can only be compiled by another Python version."""
+
+
+def _bytecode_name(version: tuple[int, int]) -> str:
+    return f"__pycache__/{posixpath.splitext(SCRIPT_FILE)[0]}.cpython-{version[0]}{version[1]}.pyc"
+
+
+def _bytecode_matches(pyc: bytes, source: bytes, magic: bytes) -> bool:
+    if len(pyc) < 16 or pyc[:4] != magic or int.from_bytes(pyc[4:8], "little") != CHECKED_HASH_FLAGS:
+        return False
+    # The source hash is keyed by the magic number, so any Python version can check another's bytecode.
+    return pyc[8:16] == _imp.source_hash(int.from_bytes(magic, "little"), source)
+
+
+def _compile_bytecode(source: bytes) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / SCRIPT_FILE
+        script.write_bytes(source)
+        compiled = Path(tmp) / "compiled.pyc"
+        py_compile.compile(
+            str(script), cfile=str(compiled), dfile=RUNTIME_SCRIPT, doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
+        return compiled.read_bytes()
+
+
+def _function_app_bytecode(folder: Path, version: tuple[int, int], source: bytes, magic: bytes) -> bytes:
+    """Keep the committed bytecode while it matches the source; compile only when this Python can."""
+    name = _bytecode_name(version)
+    committed = folder / PREBUILT_ARCHIVE
+    if committed.is_file():
+        try:
+            with zipfile.ZipFile(committed) as zf:
+                pyc = zf.read(name) if name in zf.namelist() else b""
+        except zipfile.BadZipFile:
+            pyc = b""
+        if _bytecode_matches(pyc, source, magic):
+            return pyc
+    if sys.version_info[:2] == version and importlib.util.MAGIC_NUMBER == magic:
+        return _compile_bytecode(source)
+    raise NeedsPython(
+        f"{SCRIPT_FILE} changed, so its bytecode needs Python {version[0]}.{version[1]}: "
+        f"run `python{version[0]}.{version[1]} tools/repack.py`"
+    )
+
+
+def prebuilt_zip(scaffold: bytes, script: bytes, metadata: bytes, layer: bytes, bytecode: tuple[str, bytes]) -> bytes:
+    """SourceCode.zip's scaffold without requirements.txt, the current sources, their bytecode and the layer."""
+    with zipfile.ZipFile(io.BytesIO(scaffold)) as zf:
+        members = [
+            (i.filename, zf.read(i)) for i in zf.infolist()
+            if not i.is_dir()
+            and i.filename not in (REQUIREMENTS_FILE, SCRIPT_FILE)
+            and posixpath.basename(i.filename) != METADATA_FILE
+        ]
+    members += [(SCRIPT_FILE, script), bytecode, (METADATA_MEMBER, metadata)]
+    with zipfile.ZipFile(io.BytesIO(layer)) as zf:
+        members += [(i.filename, zf.read(i)) for i in zf.infolist() if not i.is_dir()]
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        for name, content in members:
+            zf.writestr(_canonical_info(name), content)
+    return out.getvalue()
+
+
+def _layer_folders(template: Path) -> list[tuple[Path, tuple[int, int]]]:
+    found = []
+    for folder in sorted(template.iterdir()):
+        match = LAYER_FOLDER.fullmatch(folder.name)
+        if match and folder.is_dir() and (folder / DEPENDENCIES_ZIP).is_file():
+            found.append((folder, (int(match.group(1)), int(match.group(2)))))
+    return found
+
+
+def build_prebuilt(template: Path, scaffold: bytes, script: bytes, metadata: bytes) -> tuple[dict, dict]:
+    """Return ({path: expected bytes}, {path: why it cannot be built here}) for the Python-<version> folders."""
+    outputs, pending = {}, {}
+    for folder, version in _layer_folders(template):
+        target = folder / PREBUILT_ARCHIVE
+        try:
+            magic = bytes.fromhex(json.loads((folder / MANIFEST_FILE).read_text(encoding="utf-8"))["bytecodeMagic"])
+        except (OSError, ValueError, KeyError) as exc:
+            raise RepackError(f"{folder}: {MANIFEST_FILE} has no bytecodeMagic ({exc}); rebuild the layer") from None
+        try:
+            bytecode = _function_app_bytecode(folder, version, script, magic)
+        except NeedsPython as exc:
+            pending[target] = str(exc)
+            continue
+        layer = (folder / DEPENDENCIES_ZIP).read_bytes()
+        outputs[target] = prebuilt_zip(scaffold, script, metadata, layer, (_bytecode_name(version), bytecode))
+    return outputs, pending
+
+
 def _zip_diff(old: bytes, new: bytes) -> list[str]:
     old_sig = {s[0]: s for s in _zip_signature(old)}
     new_sig = {s[0]: s for s in _zip_signature(new)}
@@ -304,8 +426,8 @@ def discover_templates() -> list[Path]:
     )
 
 
-def build(template: Path) -> dict[Path, bytes]:
-    """Return {path: expected bytes} for every derived artifact of a template."""
+def build(template: Path) -> tuple[dict[Path, bytes], dict[Path, str]]:
+    """Return ({path: expected bytes}, {path: why it cannot be built here}) for every derived artifact."""
     script = template / SCRIPT_FILE
     if not script.is_file():
         raise RepackError(f"{template}: no {SCRIPT_FILE}")
@@ -320,7 +442,14 @@ def build(template: Path) -> dict[Path, bytes]:
     outputs = {metadata_path: metadata}
     for archive in archives:
         outputs[archive] = rebuild_zip(archive.read_bytes(), source, metadata)
-    return outputs
+    pending = {}
+    if _layer_folders(template):
+        scaffold = outputs.get(template / SCAFFOLD_ARCHIVE)
+        if scaffold is None:
+            raise RepackError(f"{template}: prebuilt packages need {SCAFFOLD_ARCHIVE} for their scaffold")
+        prebuilt, pending = build_prebuilt(template, scaffold, source, metadata)
+        outputs.update(prebuilt)
+    return outputs, pending
 
 
 def _stale(path: Path, expected: bytes) -> list[str]:
@@ -350,10 +479,12 @@ def main(argv: list[str]) -> int:
         print("No templates with packaged artifacts found.")
         return 0
 
-    stale = {}
+    stale, pending = {}, {}
     try:
         for template in templates:
-            for path, expected in build(template).items():
+            outputs, unbuildable = build(template)
+            pending.update(unbuildable)
+            for path, expected in outputs.items():
                 problems = _stale(path, expected)
                 if not problems:
                     continue
@@ -365,20 +496,28 @@ def main(argv: list[str]) -> int:
         return 2
 
     if args.check:
-        if stale:
+        if stale or pending:
             print("Packaged artifacts are out of date with their sources:")
             for path, problems in stale.items():
                 print(f"  {_display(path)}")
                 for p in problems:
                     print(f"    - {p}")
-            print("\nFix: run `python tools/repack.py` and commit the result.")
+            for path, reason in pending.items():
+                print(f"  {_display(path)}")
+                print(f"    - {reason}")
+            if pending:
+                print("\nFix: run the commands above, then `python tools/repack.py`, and commit the result.")
+            else:
+                print("\nFix: run `python tools/repack.py` and commit the result.")
             return 1
         print(f"Checked {len(templates)} template(s); packaged artifacts are up to date.")
         return 0
 
     for path, problems in stale.items():
         print(f"updated {_display(path)} ({'; '.join(problems)})")
-    if not stale:
+    for path, reason in pending.items():
+        print(f"skipped {_display(path)}: {reason}", file=sys.stderr)
+    if not stale and not pending:
         print("All packaged artifacts already up to date.")
     return 0
 
