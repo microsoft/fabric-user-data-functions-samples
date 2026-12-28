@@ -2,12 +2,12 @@
   "python": "3.11.18",
   "platform": "linux-x86_64",
   "bytecodeMagic": "a70d0d0a",
-  "builtBy": "local",
+  "builtBy": "https://github.com/microsoft/fabric-user-data-functions-samples/actions/runs/52401406374",
   "inputs": {
     "builderVersion": 1,
     "connectorWheel": {
-      "name": "fabric_user_data_functions_connector-20261222.2-py3-none-any.whl",
-      "sha256": "91d6831998993095fa1747a27bba82027a77433c80551ca544de0020ecfda307"
+      "name": "fabric_user_data_functions_connector-0.0.0.dev22470271-py3-none-any.whl",
+      "sha256": "44545b9f94d81ea7c481c4846f65b20d2bd8d9c7c2259cbe8c58adfc507a0d8c"
     },
     "requirements": [
       "fabric-user-data-functions ~= 1.0",
@@ -91,7 +91,7 @@
     "aiohttp": "3.14.1",
     "aiosignal": "1.4.0",
     "annotated-doc": "0.0.7",
-    "annotated-types": "0.8.0",
+    "annotated-types": "0.9.0",
     "anyio": "4.16.0",
     "attrs": "26.1.0",
     "azure-connectors": "1.1.0",
@@ -102,24 +102,24 @@
     "certifi": "2026.11.20",
     "charset-normalizer": "3.5.3",
     "click": "8.5.1",
-    "fabric-user-data-functions-connector": "20261222.2",
-    "fastapi": "0.168.1",
+    "fabric-user-data-functions-connector": "0.0.0.dev22470271",
+    "fastapi": "0.170.1",
     "frozenlist": "1.8.0",
     "h11": "0.16.0",
     "idna": "3.22",
     "markupsafe": "3.0.4",
     "multidict": "6.9.1",
-    "opentelemetry-api": "1.46.1",
+    "opentelemetry-api": "1.46.2",
     "propcache": "0.5.4",
     "pydantic": "2.14.4",
     "pydantic-core": "2.50.5",
     "pyjwt": "2.15.1",
     "requests": "2.34.2",
-    "starlette": "1.10.0",
+    "starlette": "1.11.2",
     "typing-extensions": "4.16.0",
     "typing-inspection": "0.4.5",
     "urllib3": "2.8.1",
-    "uvicorn": "0.57.0",
+    "uvicorn": "0.58.0",
     "werkzeug": "3.1.9",
     "yarl": "1.25.1"
   },
@@ -240,13 +240,13 @@
   },
   "bytecode": {
     "sourceKept": 141,
-    "sourceRemoved": 711,
+    "sourceRemoved": 713,
     "notCompiled": []
   },
   "dependenciesZip": {
-    "sha256": "4477a9d6952fa6e046a36a1d2e7770bfba7e9a6de0de28382f4a796072d5e570",
-    "bytes": 8999162,
-    "files": 1319,
-    "unpackedBytes": 24191953
+    "sha256": "6c1444fd607781d79057420cff2168fdd270d3c7d8adc508f0bfc1ddd9b2d54b",
+    "bytes": 9014313,
+    "files": 1323,
+    "unpackedBytes": 24220033
   }
 }
