@@ -1522,7 +1522,10 @@ async def _call_acn(client, methodName: str, kwargs: dict, functionName: str,
             pass
 
     try:
-        result = getattr(client, methodName)(**kwargs)
+        if callable(methodName):
+            result = methodName(client, **kwargs)
+        else:
+            result = getattr(client, methodName)(**kwargs)
         if isinstance(result, AsyncItemPaged):
             # Fetch exactly one page, retaining wire names, nulls and nextLink.
             # Draining the pager would change the existing bounded response contract.
@@ -1774,6 +1777,35 @@ _EXCELONLINEBUSINESS_OPERATIONS = {
 }
 
 
+_TRANSCRIPT_CONTENT_FORMAT = "text/vtt"
+
+
+async def _get_meeting_transcript_content(client, meeting_id: str, transcript_id: str) -> dict:
+    # The generated get_meeting_transcript_content sends no format, so Graph sees
+    # Accept */* and rejects it with 422, and it would then json.loads the VTT
+    # body. Request VTT explicitly and wrap it so the response stays JSON. Drop
+    # this once the SDK declares $format and a text response for this operation.
+    from urllib.parse import quote
+    from azure.connectors import ConnectorException
+
+    url = (
+        f"{client._connection_runtime_url}/v1.0/me/onlineMeetings/"
+        f"{quote(str(meeting_id), safe='')}/transcripts/"
+        f"{quote(str(transcript_id), safe='')}/content"
+        f"?$format={_TRANSCRIPT_CONTENT_FORMAT}"
+    )
+    response = await client.http_client.send(
+        "GET", url, body=None, headers={"Accept": _TRANSCRIPT_CONTENT_FORMAT}
+    )
+    if not (200 <= response.status < 300):
+        raise ConnectorException("GET", url, response.status, response.text, response=response)
+    headers = {name.lower(): value for name, value in (response.headers or {}).items()}
+    return {
+        "content": response.text or "",
+        "contentType": headers.get("content-type", _TRANSCRIPT_CONTENT_FORMAT),
+    }
+
+
 # Teams (App only). teamId/channelId are meant to be pinned per connection;
 # until BaaS injects them, the caller supplies them. Excluded: team/channel/
 # member management, card-and-wait, feed notifications, triggers.
@@ -1788,7 +1820,7 @@ _TEAMS_OWNER_WIDE_OPERATIONS = {
     "listMeetingTranscriptsAsync": ("list_meeting_transcripts", lambda d: {
         "meeting_id": _required(d, "meetingId"),
     }),
-    "getMeetingTranscriptContentAsync": ("get_meeting_transcript_content", lambda d: {
+    "getMeetingTranscriptContentAsync": (_get_meeting_transcript_content, lambda d: {
         "meeting_id": _required(d, "meetingId"),
         "transcript_id": _required(d, "transcriptId"),
     }),
@@ -2306,3 +2338,55 @@ _VISUALSTUDIOTEAMSERVICES_OPERATIONS = {
 @udf.streaming_function()
 async def rayfin_visualstudioteamservices_v1(payload: dict) -> fn.StreamResponse:
     return await _invoke_acn("visualstudioteamservices", _VISUALSTUDIOTEAMSERVICES_OPERATIONS, payload)
+
+
+# Single ACN dispatch: one HTTP function for every ACN connector. The platform
+# names the connector in payload.connector after validating the project's
+# declared connector and pinned version; callers cannot set it. The
+# per-connector functions above stay deployed as aliases, so moving traffic
+# between the two entry points is a server-side switch with no redeploy.
+# connector slug -> {connector version -> operation table}
+_ACN_DISPATCH = {
+    "office365users": {1: _OFFICE365USERS_OPERATIONS},
+    "sharepointonline": {1: _SHAREPOINTONLINE_OPERATIONS},
+    "office365": {1: {
+        **_OFFICE365_OPERATIONS, **_OFFICE365_OWNER_WIDE_OPERATIONS,
+        **_OFFICE365_OWNER_WRITE_OPERATIONS}},
+    "excelonlinebusiness": {1: _EXCELONLINEBUSINESS_OPERATIONS},
+    "teams": {1: {
+        **_TEAMS_OPERATIONS, **_TEAMS_OWNER_WIDE_OPERATIONS,
+        **_TEAMS_OWNER_WRITE_OPERATIONS}},
+    "onedriveforbusiness": {1: {
+        **_ONEDRIVEFORBUSINESS_OPERATIONS, **_ONEDRIVEFORBUSINESS_OWNER_WIDE_OPERATIONS,
+        **_ONEDRIVEFORBUSINESS_OWNER_WRITE_OPERATIONS}},
+    "office365groups": {1: _OFFICE365GROUPS_OPERATIONS},
+    "microsoftforms": {1: _MICROSOFTFORMS_OPERATIONS},
+    "planner": {1: _PLANNER_OPERATIONS},
+    "azuread": {1: _AZUREAD_OPERATIONS},
+    "kusto": {1: _KUSTO_OPERATIONS},
+    "visualstudioteamservices": {1: _VISUALSTUDIOTEAMSERVICES_OPERATIONS},
+}
+
+
+@udf.streaming_function()
+async def rayfin_acn_v1(payload: dict) -> fn.StreamResponse:
+    connector = payload.get("connector")
+    if not isinstance(connector, dict):
+        connector = {}
+    slug, version = connector.get("slug"), connector.get("version")
+    versions = _ACN_DISPATCH.get(slug) if isinstance(slug, str) else None
+    # bool is an int subclass, so True would otherwise select version 1.
+    operations = None
+    if versions is not None and isinstance(version, int) and not isinstance(version, bool):
+        operations = versions.get(version)
+    if operations is None:
+        logging.warning("rayfin_acn_v1: rejected connector %r version %r", slug, version)
+        return _error_response(
+            "payload.connector must name a supported ACN connector slug and version",
+            "BadRequest", "query", "400",
+        )
+
+    logging.info("rayfin_acn_v1: dispatching to %s v%s", slug, version)
+    # Adapters never see routing data.
+    routed = {key: value for key, value in payload.items() if key != "connector"}
+    return await _invoke_acn(slug, operations, routed)
