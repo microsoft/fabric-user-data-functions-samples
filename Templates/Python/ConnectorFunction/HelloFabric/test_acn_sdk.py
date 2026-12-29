@@ -90,6 +90,9 @@ class AcnSdkTests(unittest.IsolatedAsyncioTestCase):
             try:
                 for table in tables:
                     for operation, (method_name, build) in table.items():
+                        if callable(method_name):
+                            # Adapter-owned handlers bypass the generated method; tested separately.
+                            continue
                         with self.subTest(slug=slug, operation=operation):
                             method = getattr(client, method_name)
                             kwargs = build(INPUT)
@@ -108,6 +111,24 @@ class AcnSdkTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(send.await_count, 1)
             finally:
                 await client.close()
+
+    async def test_transcript_content_requests_vtt_through_the_released_client(self):
+        client = self.app._new_acn_client(
+            "teams", RUNTIME_URL, self.app._AcnAccessTokenCredential("test-token"))
+        vtt = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\n<v A>hi</v>\r\n"
+        send = AsyncMock(return_value=ConnectorResponseSnapshot(
+            200, {"Content-Type": "text/vtt"}, vtt, vtt.encode()))
+        try:
+            with patch.object(client.http_client, "send", send):
+                response, body = await self.invoke(
+                    "teams", "getMeetingTranscriptContentAsync", client, meetingId="m/1", transcriptId="t")
+        finally:
+            await client.close()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body, {"content": vtt, "contentType": "text/vtt"})
+        send.assert_awaited_once_with(
+            "GET", RUNTIME_URL + "/v1.0/me/onlineMeetings/m%2F1/transcripts/t/content?$format=text/vtt",
+            body=None, headers={"Accept": "text/vtt"})
 
     async def test_planner_empty_successful_writes_do_not_become_errors(self):
         client = self.app._new_acn_client(
