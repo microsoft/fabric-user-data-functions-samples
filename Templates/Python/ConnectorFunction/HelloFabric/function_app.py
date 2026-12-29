@@ -1522,7 +1522,10 @@ async def _call_acn(client, methodName: str, kwargs: dict, functionName: str,
             pass
 
     try:
-        result = getattr(client, methodName)(**kwargs)
+        if callable(methodName):
+            result = methodName(client, **kwargs)
+        else:
+            result = getattr(client, methodName)(**kwargs)
         if isinstance(result, AsyncItemPaged):
             # Fetch exactly one page, retaining wire names, nulls and nextLink.
             # Draining the pager would change the existing bounded response contract.
@@ -1774,6 +1777,35 @@ _EXCELONLINEBUSINESS_OPERATIONS = {
 }
 
 
+_TRANSCRIPT_CONTENT_FORMAT = "text/vtt"
+
+
+async def _get_meeting_transcript_content(client, meeting_id: str, transcript_id: str) -> dict:
+    # The generated get_meeting_transcript_content sends no format, so Graph sees
+    # Accept */* and rejects it with 422, and it would then json.loads the VTT
+    # body. Request VTT explicitly and wrap it so the response stays JSON. Drop
+    # this once the SDK declares $format and a text response for this operation.
+    from urllib.parse import quote
+    from azure.connectors import ConnectorException
+
+    url = (
+        f"{client._connection_runtime_url}/v1.0/me/onlineMeetings/"
+        f"{quote(str(meeting_id), safe='')}/transcripts/"
+        f"{quote(str(transcript_id), safe='')}/content"
+        f"?$format={_TRANSCRIPT_CONTENT_FORMAT}"
+    )
+    response = await client.http_client.send(
+        "GET", url, body=None, headers={"Accept": _TRANSCRIPT_CONTENT_FORMAT}
+    )
+    if not (200 <= response.status < 300):
+        raise ConnectorException("GET", url, response.status, response.text, response=response)
+    headers = {name.lower(): value for name, value in (response.headers or {}).items()}
+    return {
+        "content": response.text or "",
+        "contentType": headers.get("content-type", _TRANSCRIPT_CONTENT_FORMAT),
+    }
+
+
 # Teams (App only). teamId/channelId are meant to be pinned per connection;
 # until BaaS injects them, the caller supplies them. Excluded: team/channel/
 # member management, card-and-wait, feed notifications, triggers.
@@ -1788,7 +1820,7 @@ _TEAMS_OWNER_WIDE_OPERATIONS = {
     "listMeetingTranscriptsAsync": ("list_meeting_transcripts", lambda d: {
         "meeting_id": _required(d, "meetingId"),
     }),
-    "getMeetingTranscriptContentAsync": ("get_meeting_transcript_content", lambda d: {
+    "getMeetingTranscriptContentAsync": (_get_meeting_transcript_content, lambda d: {
         "meeting_id": _required(d, "meetingId"),
         "transcript_id": _required(d, "transcriptId"),
     }),

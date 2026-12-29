@@ -27,9 +27,20 @@ ADO = {"account": "contoso", "project": "Demo"}
 
 
 class ConnectorException(Exception):
-    def __init__(self, status_code, response_body):
+    # Accepts the SDK's (method, path, status_code, response_body) form as well.
+    def __init__(self, *args, response=None):
         super().__init__("leaks /apim/x/connection-id")
-        self.status_code, self.response_body = status_code, response_body
+        self.status_code, self.response_body = args[-2:]
+
+
+class _TranscriptHttp:
+    def __init__(self, status, text, headers=None):
+        self.calls = []
+        self.response = types.SimpleNamespace(status=status, text=text, headers=headers or {})
+
+    async def send(self, method, url, body=None, **kwargs):
+        self.calls.append((method, url, body, kwargs))
+        return self.response
 
 
 class FakeClient:
@@ -453,6 +464,35 @@ class AcnAdapterTests(unittest.TestCase):
         response = asyncio.run(app.rayfin_planner_v1({"input": {"connectionRuntimeUrl": RUNTIME_URL}}))
         self.assertEqual(response.headers, {"x-fabric-udf-status": "BadRequest"})
         self.assertEqual(response.media_type, "application/json")
+
+    def _invoke_transcript_content(self, status, text, headers=None):
+        http = _TranscriptHttp(status, text, headers)
+        with patch.object(FakeClient, "http_client", http, create=True), \
+                patch.object(FakeClient, "_connection_runtime_url", RUNTIME_URL, create=True):
+            response = _invoke("teams", "getMeetingTranscriptContentAsync",
+                               meetingId="MSo/a=b", transcriptId="t/1")
+        return http, response
+
+    def test_transcript_content_requests_vtt_and_wraps_it(self):
+        vtt = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\n<v A>hi</v>\r\n"
+        http, (status, body) = self._invoke_transcript_content(200, vtt, {"Content-Type": "text/vtt"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"content": vtt, "contentType": "text/vtt"})
+        [(method, url, request_body, kwargs)] = http.calls
+        self.assertEqual((method, request_body), ("GET", None))
+        self.assertEqual(url, RUNTIME_URL + "/v1.0/me/onlineMeetings/MSo%2Fa%3Db/transcripts/t%2F1/content"
+                         "?$format=text/vtt")
+        self.assertEqual(kwargs["headers"], {"Accept": "text/vtt"})
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_transcript_content_maps_upstream_errors(self):
+        graph_error = json.dumps({"error": {"code": "BadRequest", "message": "Invalid format '*/*' specified."}})
+        with self.assertLogs(level="WARNING") as logs:
+            _, response = self._invoke_transcript_content(422, graph_error)
+        self.assertEqual(_error(response), {
+            "message": "Invalid format '*/*' specified.", "code": "BadRequest", "category": "api",
+            "details": "422"})
+        self.assertNotIn("connection-id", response[1] + "\n".join(logs.output))
 
     def test_errors_map_to_udf_status_and_error_code(self):
         cases = (
