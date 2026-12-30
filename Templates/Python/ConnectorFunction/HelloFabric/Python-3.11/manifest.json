@@ -1,0 +1,252 @@
+{
+  "python": "3.11.18",
+  "platform": "linux-x86_64",
+  "bytecodeMagic": "a70d0d0a",
+  "builtBy": "local",
+  "inputs": {
+    "builderVersion": 1,
+    "connectorWheel": {
+      "name": "fabric_user_data_functions_connector-20261222.2-py3-none-any.whl",
+      "sha256": "91d6831998993095fa1747a27bba82027a77433c80551ca544de0020ecfda307"
+    },
+    "requirements": [
+      "fabric-user-data-functions ~= 1.0",
+      "aiohttp==3.14.1",
+      "azurefunctions-extensions-http-fastapi==1.0.1",
+      "azure-connectors==1.1.0"
+    ],
+    "acnConnectors": {
+      "azuread": [
+        "azure.connectors.azure_ad",
+        "AzureADClient"
+      ],
+      "excelonlinebusiness": [
+        "azure.connectors.excel_online_business",
+        "ExcelOnlineBusinessClient"
+      ],
+      "kusto": [
+        "azure.connectors.kusto",
+        "KustoClient"
+      ],
+      "microsoftforms": [
+        "azure.connectors.microsoft_forms",
+        "MicrosoftFormsClient"
+      ],
+      "office365": [
+        "azure.connectors.office365",
+        "Office365Client"
+      ],
+      "office365groups": [
+        "azure.connectors.office365_groups",
+        "Office365GroupsClient"
+      ],
+      "office365users": [
+        "azure.connectors.office365_users",
+        "Office365UsersClient"
+      ],
+      "onedriveforbusiness": [
+        "azure.connectors.onedrive_for_business",
+        "OneDriveForBusinessClient"
+      ],
+      "planner": [
+        "azure.connectors.planner",
+        "PlannerClient"
+      ],
+      "sharepointonline": [
+        "azure.connectors.sharepoint_online",
+        "SharePointOnlineClient"
+      ],
+      "teams": [
+        "azure.connectors.teams",
+        "TeamsClient"
+      ],
+      "visualstudioteamservices": [
+        "azure.connectors.visual_studio_team_services",
+        "VisualStudioTeamServicesClient"
+      ]
+    }
+  },
+  "functions": [
+    "rayfin_acn_v1",
+    "rayfin_azuread_v1",
+    "rayfin_data_agent_v1",
+    "rayfin_eventhouse_v1",
+    "rayfin_excelonlinebusiness_v1",
+    "rayfin_fabriciq_mcp_v1",
+    "rayfin_kusto_v1",
+    "rayfin_microsoftforms_v1",
+    "rayfin_office365_v1",
+    "rayfin_office365groups_v1",
+    "rayfin_office365users_v1",
+    "rayfin_onedriveforbusiness_v1",
+    "rayfin_planner_v1",
+    "rayfin_semantic_model_v1",
+    "rayfin_sharepointonline_v1",
+    "rayfin_teams_v1",
+    "rayfin_telemetry_v1",
+    "rayfin_visualstudioteamservices_v1"
+  ],
+  "installed": {
+    "aiohappyeyeballs": "2.7.1",
+    "aiohttp": "3.14.1",
+    "aiosignal": "1.4.0",
+    "annotated-doc": "0.0.7",
+    "annotated-types": "0.8.0",
+    "anyio": "4.16.0",
+    "attrs": "26.1.0",
+    "azure-connectors": "1.1.0",
+    "azure-core": "1.41.0",
+    "azure-functions": "1.26.0",
+    "azurefunctions-extensions-base": "1.2.0",
+    "azurefunctions-extensions-http-fastapi": "1.0.1",
+    "certifi": "2026.11.20",
+    "charset-normalizer": "3.5.3",
+    "click": "8.5.1",
+    "fabric-user-data-functions-connector": "20261222.2",
+    "fastapi": "0.168.1",
+    "frozenlist": "1.8.0",
+    "h11": "0.16.0",
+    "idna": "3.22",
+    "markupsafe": "3.0.4",
+    "multidict": "6.9.1",
+    "opentelemetry-api": "1.46.1",
+    "propcache": "0.5.4",
+    "pydantic": "2.14.4",
+    "pydantic-core": "2.50.5",
+    "pyjwt": "2.15.1",
+    "requests": "2.34.2",
+    "starlette": "1.10.0",
+    "typing-extensions": "4.16.0",
+    "typing-inspection": "0.4.5",
+    "urllib3": "2.8.1",
+    "uvicorn": "0.57.0",
+    "werkzeug": "3.1.9",
+    "yarl": "1.25.1"
+  },
+  "acnClients": {
+    "kept": [
+      "azure_ad",
+      "excel_online_business",
+      "kusto",
+      "microsoft_forms",
+      "office365",
+      "office365_groups",
+      "office365_users",
+      "onedrive_for_business",
+      "planner",
+      "sharepoint_online",
+      "teams",
+      "visual_studio_team_services"
+    ],
+    "removed": [
+      "arm",
+      "azure_automation",
+      "azure_blob",
+      "azure_data_factory",
+      "azure_digital_twins",
+      "azure_event_grid",
+      "azure_iot_central",
+      "azure_monitor_logs",
+      "azure_queues",
+      "azure_tables",
+      "azure_vm",
+      "box",
+      "campfire",
+      "clicksend_sms",
+      "cloudconvert",
+      "cloudmersive_convert",
+      "common_data_service",
+      "dataflows",
+      "dataflows_sms",
+      "documentdb",
+      "docusign",
+      "docuware",
+      "dropbox",
+      "dynamics_ax",
+      "elfsquad_data",
+      "etsy",
+      "event_hubs",
+      "eventbrite",
+      "excel_online",
+      "formstack_forms",
+      "freshservice",
+      "ftp",
+      "github",
+      "google_calendar",
+      "google_drive",
+      "google_tasks",
+      "impexium",
+      "infusionsoft",
+      "insightly",
+      "jedox_odata_hub",
+      "jira",
+      "key_vault",
+      "mailchimp",
+      "meeting_room_map",
+      "microsoft_bookings",
+      "monday",
+      "mq",
+      "ms_graph_groups_and_users",
+      "office365_groups_mail",
+      "onedrive",
+      "onenote",
+      "orderful",
+      "outlook",
+      "pdf_co",
+      "pipedrive",
+      "plivo",
+      "plumsail",
+      "power_bi",
+      "projectplace",
+      "replicon",
+      "rev_ai",
+      "rss",
+      "salesforce",
+      "seismic_planner",
+      "sendgrid",
+      "service_bus",
+      "servicenow",
+      "shifts",
+      "signinghub",
+      "slack",
+      "smtp",
+      "sql",
+      "starmind",
+      "starrez_rest_v1",
+      "tallyfy",
+      "text_request",
+      "ticketmaster",
+      "todo",
+      "trello",
+      "twitter",
+      "typeform",
+      "universal_print",
+      "way_we_do",
+      "wdatp",
+      "webex",
+      "word_online_business",
+      "wordpress",
+      "yammer",
+      "zendesk",
+      "zeptomail",
+      "zoho_sign"
+    ]
+  },
+  "strip": {
+    "mode": "auto",
+    "libraries": 12,
+    "stripped": 12,
+    "savedBytes": 6811992
+  },
+  "bytecode": {
+    "sourceKept": 141,
+    "sourceRemoved": 711,
+    "notCompiled": []
+  },
+  "dependenciesZip": {
+    "sha256": "4477a9d6952fa6e046a36a1d2e7770bfba7e9a6de0de28382f4a796072d5e570",
+    "bytes": 8999162,
+    "files": 1319,
+    "unpackedBytes": 24191953
+  }
+}

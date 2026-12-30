@@ -24,13 +24,15 @@ jobs:
         run: python .github/scripts/check_function_metadata.py
       - name: Check packaged artifacts match function_app.py
         run: python tools/repack.py --check
+      - name: Check the connector dependency layers match their inputs
+        run: python tools/build_connector_layer.py check
       - name: Check the ring default matches the target branch
         env:
           BRANCH: ${{ github.base_ref || github.ref_name }}
         run: python tools/sync_ring.py --check --branch "$BRANCH"
       - name: Test repository tools
         run: python -B -m unittest discover -s tools -p "test_*.py"
-      - name: Install released ACN SDK
-        run: python -m pip install azure-connectors==1.0.0
+      - name: Install the ACN SDK the template requests
+        run: python -m pip install "$(python tools/build_connector_layer.py requirement azure-connectors)"
       - name: Check ACN adapter contracts
         run: python -B -m unittest discover -s Templates/Python/ConnectorFunction/HelloFabric -p "test_acn*.py"

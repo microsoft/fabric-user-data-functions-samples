@@ -2,6 +2,8 @@ name: Validate zip permissions
 
 on:
   pull_request:
+  # Started by build-connector-packages.yml for the commits it pushes.
+  workflow_dispatch:
 
 permissions:
   contents: read
