@@ -574,6 +574,210 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 
 
 # ---------------------------------------------------------------------------
+# IQ agent -- chat with the agents of the IQ application an app belongs to
+# ---------------------------------------------------------------------------
+# The host writes workspaceId, appBackendId and iqApplicationId into the input;
+# the caller cannot set them. The caller names an agent, which is resolved to
+# its item on every call from the agents the IQ application offers this app.
+# Each call runs with the caller's Fabric token, so the caller's permission on
+# the agent decides access. Responses are relayed as they arrive.
+_MIQ_AGENT_TIMEOUT_SECONDS = 230
+_MIQ_AGENT_MAX_LIST_BYTES = 1024 * 1024
+_MIQ_AGENT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_MIQ_AGENT_RESOURCE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}")
+_MIQ_AGENT_NAME_MAX_LENGTH = 256
+_MIQ_AGENT_HOST_FIELDS = ("workspaceId", "appBackendId", "iqApplicationId")
+_MIQ_AGENT_OPERATIONS = frozenset({
+    "listAgents", "createConversation", "listConversations", "getConversationTurns",
+    "deleteConversation", "createResponse", "getResponse", "cancelResponse",
+})
+
+
+class _MiqAgentError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.body = json.dumps({"code": code, "message": message}).encode("utf-8")
+
+
+def _miq_agent_origin():
+    try:
+        parsed = urlparse(_POWERBI_BASE)
+    except ValueError as exc:
+        raise _MiqAgentError(503, "CONNECTOR_MISCONFIGURED",
+                             "POWERBI_API_BASE must use a supported Power BI HTTPS origin.") from exc
+    origin = _FABRIC_ORIGINS.get(f"{parsed.scheme}://{parsed.netloc}")
+    if (origin is None or not _mcp_header(_POWERBI_BASE, 2048)
+            or "\\" in _POWERBI_BASE or parsed.query or parsed.fragment):
+        raise _MiqAgentError(503, "CONNECTOR_MISCONFIGURED",
+                             "POWERBI_API_BASE must use a supported Power BI HTTPS origin.")
+    return origin
+
+
+def _miq_agent_text(data, name, pattern=None, max_length=256):
+    value = data.get(name)
+    if (not isinstance(value, str) or not value or len(value) > max_length
+            or (pattern is not None and not pattern.fullmatch(value))):
+        raise _MiqAgentError(400, "INVALID_INPUT", f"{name} is missing or not valid.")
+    return value
+
+
+def _miq_agent_route(operation, data):
+    """Returns (method, path under the agent's conversations route, query, body) for an operation."""
+    conversations = ""
+    if operation == "createConversation":
+        return "POST", conversations, None, {}
+    if operation == "listConversations":
+        return "GET", conversations, None, None
+    if operation in ("getConversationTurns", "deleteConversation"):
+        conversation_id = _miq_agent_text(data, "conversationId", _MIQ_AGENT_RESOURCE_ID_PATTERN)
+        if operation == "deleteConversation":
+            return "DELETE", f"{conversations}/{conversation_id}", None, None
+        return "GET", f"{conversations}/{conversation_id}/turns", None, None
+    if operation == "createResponse":
+        request = data.get("request")
+        if not isinstance(request, dict):
+            raise _MiqAgentError(400, "INVALID_INPUT", "request must be an object.")
+        return "POST", f"{conversations}/responses", None, request
+    response_id = _miq_agent_text(data, "responseId", _MIQ_AGENT_RESOURCE_ID_PATTERN)
+    if operation == "cancelResponse":
+        return "POST", f"{conversations}/responses/{response_id}/cancel", None, None
+    query = {}
+    stream = data.get("stream", False)
+    if not isinstance(stream, bool):
+        raise _MiqAgentError(400, "INVALID_INPUT", "stream must be a boolean.")
+    if stream:
+        query["stream"] = "true"
+    if "startingAfter" in data:
+        starting_after = data["startingAfter"]
+        if type(starting_after) is not int or starting_after < 0:
+            raise _MiqAgentError(400, "INVALID_INPUT", "startingAfter must be a non-negative integer.")
+        query["starting_after"] = str(starting_after)
+    return "GET", f"{conversations}/responses/{response_id}", query or None, None
+
+
+async def _miq_agent_send(session, deadline, method, url, headers, body=None, query=None):
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise asyncio.TimeoutError()
+    request_headers = dict(headers)
+    if body is not None:
+        request_headers["Content-Type"] = _JSON_MEDIA_TYPE
+    return await session.request(
+        method, url, params=query, headers=request_headers, allow_redirects=False,
+        data=None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8"),
+        timeout=aiohttp.ClientTimeout(total=remaining, sock_connect=30),
+    )
+
+
+async def _miq_agent_resolve(response, agent):
+    """Returns the IQ agent item ID of the named agent from a successful list response."""
+    body = bytearray()
+    async for chunk in response.content.iter_any():
+        body.extend(chunk)
+        if len(body) > _MIQ_AGENT_MAX_LIST_BYTES:
+            raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is too large.")
+    try:
+        document = json.loads(bytes(body))
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid JSON.") from exc
+    agents = document.get("agents") if isinstance(document, dict) else None
+    if not isinstance(agents, list):
+        raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid.")
+    for entry in agents:
+        if isinstance(entry, dict) and entry.get("name") == agent:
+            agent_id = entry.get("iqAgentId")
+            if not isinstance(agent_id, str) or not _MIQ_AGENT_ID_PATTERN.fullmatch(agent_id):
+                raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid.")
+            return agent_id
+    raise _MiqAgentError(404, "AGENT_NOT_FOUND", "No agent with this name is available to this app.")
+
+
+@udf.generic_connection(argName="fabricClient", audienceType="Fabric")
+@udf.streaming_function()
+async def rayfin_miq_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn.StreamResponse:
+    logging.info("rayfin_miq_agent_v1: invocation started")
+    session, response = None, None
+    try:
+        if not isinstance(payload, dict) or not isinstance(payload.get("input"), dict):
+            raise _MiqAgentError(400, "INVALID_INPUT", "Expected an input object.")
+        operation, data = payload.get("operation"), payload["input"]
+        if operation not in _MIQ_AGENT_OPERATIONS:
+            raise _MiqAgentError(400, "INVALID_OPERATION", "The operation is not supported.")
+        for name in _MIQ_AGENT_HOST_FIELDS:
+            _miq_agent_text(data, name, _MIQ_AGENT_ID_PATTERN)
+        agent = None if operation == "listAgents" else _miq_agent_text(
+            data, "agent", max_length=_MIQ_AGENT_NAME_MAX_LENGTH)
+        route = None if agent is None else _miq_agent_route(operation, data)
+        origin = _miq_agent_origin()
+        correlation_id = data.get("clientRequestId", str(uuid.uuid4()))
+        if not _mcp_header(correlation_id, 256):
+            raise _MiqAgentError(400, "INVALID_INPUT", "clientRequestId must contain 1-256 visible ASCII characters.")
+        access_token = fabricClient.get_access_token().get_token().token
+        if not _mcp_header(access_token, 65536):
+            raise _MiqAgentError(401, "AUTHENTICATION_FAILED", "Fabric connection did not provide an access token.")
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json, text/event-stream",
+            "x-ms-client-request-id": correlation_id,
+        }
+        deadline = asyncio.get_running_loop().time() + _MIQ_AGENT_TIMEOUT_SECONDS
+        shared = await _get_session()
+        session = aiohttp.ClientSession(connector=shared.connector, connector_owner=False,
+                                        cookie_jar=aiohttp.DummyCookieJar())
+        agents_url = (f"{origin}/v1/workspaces/{data['workspaceId']}/iqapplications/{data['iqApplicationId']}"
+                      f"/__private/apps/{data['appBackendId']}/agents")
+        response = await _miq_agent_send(session, deadline, "GET", agents_url, headers)
+        if agent is not None and 200 <= response.status < 300:
+            agent_id = await _miq_agent_resolve(response, agent)
+            response.release()
+            response = None
+            method, path, query, body = route
+            url = f"{origin}/v1/workspaces/{data['workspaceId']}/iqagents/{agent_id}/__private/conversations{path}"
+            response = await _miq_agent_send(session, deadline, method, url, headers, body, query)
+        if 300 <= response.status < 400:
+            raise _MiqAgentError(502, "UPSTREAM_REDIRECT", "Redirects are not supported.")
+    except BaseException as exc:
+        if response is not None:
+            response.release()
+        if session is not None:
+            await session.close()
+        if isinstance(exc, _MiqAgentError):
+            error = exc
+        elif isinstance(exc, asyncio.TimeoutError):
+            error = _MiqAgentError(504, "UPSTREAM_TIMEOUT", "The agent did not answer in time.")
+        elif isinstance(exc, (aiohttp.ClientPayloadError, UnicodeError)):
+            error = _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent response could not be read.")
+        elif isinstance(exc, aiohttp.ClientError):
+            error = _MiqAgentError(503, "UPSTREAM_UNAVAILABLE", "The agent service can't be reached.")
+        else:
+            if isinstance(exc, asyncio.CancelledError):
+                logging.info("rayfin_miq_agent_v1: invocation cancelled")
+            raise
+        logging.warning("rayfin_miq_agent_v1: invocation failed with HTTP %s", error.status)
+        return fn.StreamResponse(iter([error.body]), status_code=error.status, media_type=_JSON_MEDIA_TYPE)
+
+    upstream = response
+
+    async def relay():
+        try:
+            async with asyncio.timeout(max(0, deadline - asyncio.get_running_loop().time())):
+                async for chunk in upstream.content.iter_any():
+                    yield chunk
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            logging.warning("rayfin_miq_agent_v1: response stream failed.")
+            raise
+        finally:
+            upstream.release()
+            await session.close()
+
+    if not 200 <= upstream.status < 300:
+        logging.warning("rayfin_miq_agent_v1: upstream answered HTTP %s", upstream.status)
+    return fn.StreamResponse(relay(), status_code=upstream.status,
+                             media_type=upstream.headers.get("Content-Type", _JSON_MEDIA_TYPE))
+
+
+# ---------------------------------------------------------------------------
 # Eventhouse -- saved, parameterized queries
 # ---------------------------------------------------------------------------
 # Next to operation and input, the host adds payload fields that the caller
