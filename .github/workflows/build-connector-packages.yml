@@ -14,10 +14,11 @@
 # Known limits:
 # 1. Only branches of this repository can be pushed to, so pull requests from
 #    forks are skipped. Run the tools locally and commit the result instead.
-# 2. Pushes made with GITHUB_TOKEN do not trigger workflows, so this job runs the
-#    validations before pushing and then starts the validation workflows for the
-#    new commit (workflow_dispatch runs are allowed), which report their checks on
-#    the pull request.
+# 2. Runs that a GITHUB_TOKEN push triggers on the pull request wait for a
+#    maintainer's approval, so this job runs the validations before pushing and
+#    then starts the validation workflows for the new commit (workflow_dispatch
+#    runs are allowed), which report their checks on the pull request. The runs
+#    waiting for approval repeat those checks; approving them is optional.
 # 3. A rebuilt layer installs the newest versions the requirements allow, so
 #    dependencies the template does not pin can move between rebuilds. Review
 #    the installed versions in manifest.json.
