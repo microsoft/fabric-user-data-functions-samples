@@ -95,6 +95,46 @@ def _validate_telemetry_timespan(value: object) -> Optional[str]:
     return value
 
 
+async def _fetch_managed_identity_token(resource: str) -> tuple[str, float]:
+    """Gets a token for this function's system-assigned managed identity.
+
+    Calls the Functions identity endpoint directly, so the template does not
+    need azure-identity and its msal/cryptography dependencies.
+    """
+    identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
+    identity_header = os.environ.get("IDENTITY_HEADER")
+    if not identity_endpoint or not identity_header:
+        raise RuntimeError("Managed identity is unavailable")
+
+    session = await _get_session()
+    response = await session.get(
+        identity_endpoint,
+        params={
+            "resource": resource,
+            "api-version": "2019-08-01",
+        },
+        headers={"X-IDENTITY-HEADER": identity_header},
+    )
+    try:
+        if response.status != 200:
+            await response.read()
+            raise RuntimeError("Managed identity token acquisition failed")
+        token_response = await response.json()
+    finally:
+        response.release()
+
+    if not isinstance(token_response, dict):
+        raise RuntimeError("Managed identity returned an invalid token")
+    access_token = token_response.get("access_token")
+    try:
+        expires_on = float(token_response.get("expires_on", 0))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Managed identity returned an invalid token") from exc
+    if not access_token or expires_on <= time.time():
+        raise RuntimeError("Managed identity returned an invalid token")
+    return access_token, expires_on
+
+
 async def _get_telemetry_access_token() -> str:
     global _telemetry_token, _telemetry_token_expires_at
 
@@ -107,38 +147,7 @@ async def _get_telemetry_access_token() -> str:
         if _telemetry_token and now < _telemetry_token_expires_at - 60:
             return _telemetry_token
 
-        identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
-        identity_header = os.environ.get("IDENTITY_HEADER")
-        if not identity_endpoint or not identity_header:
-            raise RuntimeError("Managed identity is unavailable")
-
-        session = await _get_session()
-        response = await session.get(
-            identity_endpoint,
-            params={
-                "resource": _LOG_ANALYTICS_RESOURCE,
-                "api-version": "2019-08-01",
-            },
-            headers={"X-IDENTITY-HEADER": identity_header},
-        )
-        try:
-            if response.status != 200:
-                await response.read()
-                raise RuntimeError("Managed identity token acquisition failed")
-            token_response = await response.json()
-        finally:
-            response.release()
-
-        if not isinstance(token_response, dict):
-            raise RuntimeError("Managed identity returned an invalid token")
-        access_token = token_response.get("access_token")
-        try:
-            expires_on = float(token_response.get("expires_on", 0))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("Managed identity returned an invalid token") from exc
-        if not access_token or expires_on <= now:
-            raise RuntimeError("Managed identity returned an invalid token")
-
+        access_token, expires_on = await _fetch_managed_identity_token(_LOG_ANALYTICS_RESOURCE)
         _telemetry_token = access_token
         _telemetry_token_expires_at = expires_on
         return access_token
@@ -1233,8 +1242,7 @@ _ACN_CONNECTORS = {
 # poll is bounded so it ends before the function's own execution limit.
 _ACN_LRO_TIMEOUT_SECONDS = 230
 # Keyed by (slug, connectionRuntimeUrl). Deliberately never closed: each client
-# owns an aiohttp pool and a credential, and rebuilding both per invocation
-# would cost a handshake and an IMDS probe.
+# owns an aiohttp pool, and rebuilding it per invocation would cost a handshake.
 _acn_clients: dict = {}
 _acn_clients_lock = asyncio.Lock()
 
@@ -1250,16 +1258,59 @@ class _AcnAccessTokenCredential:
         return AccessToken(self.token, int(time.time()) + 300)
 
 
+class _AcnManagedIdentityCredential:
+    """Async credential for this function's managed identity, shared by every cached client."""
+
+    def __init__(self):
+        self._tokens: dict = {}
+        self._lock = asyncio.Lock()
+
+    def _cached(self, resource: str):
+        token = self._tokens.get(resource)
+        if token is not None and time.time() < token.expires_on - 300:
+            return token
+        return None
+
+    async def get_token(self, *scopes, **kwargs):
+        from azure.core.credentials import AccessToken
+        from azure.core.exceptions import ClientAuthenticationError
+
+        if len(scopes) != 1:
+            raise ValueError("Managed identity supports exactly one scope")
+        resource = scopes[0].removesuffix("/.default")
+        token = self._cached(resource)
+        if token is not None:
+            return token
+
+        async with self._lock:
+            token = self._cached(resource)
+            if token is not None:
+                return token
+            try:
+                access_token, expires_on = await _fetch_managed_identity_token(resource)
+            except RuntimeError as exc:
+                raise ClientAuthenticationError(str(exc)) from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # Keeps identity endpoint failures out of _call_acn's
+                # connector-unreachable mapping, as DefaultAzureCredential did.
+                raise ClientAuthenticationError("Managed identity token acquisition failed") from exc
+            token = AccessToken(access_token, int(expires_on))
+            self._tokens[resource] = token
+            return token
+
+
+_acn_managed_identity = _AcnManagedIdentityCredential()
+
+
 def _new_acn_client(slug: str, connectionRuntimeUrl: str, credential=None):
     # Deferred so a missing module fails this connector alone, not every
     # function in the app at import time (requirements.txt is generated by Fabric).
     import importlib
-    from azure.identity.aio import DefaultAzureCredential
 
     moduleName, className = _ACN_CONNECTORS[slug]
     clientClass = getattr(importlib.import_module(moduleName), className)
     if credential is None:
-        credential = DefaultAzureCredential()
+        credential = _acn_managed_identity
     return clientClass(connectionRuntimeUrl, credential)
 
 
@@ -1778,6 +1829,35 @@ _EXCELONLINEBUSINESS_OPERATIONS = {
 }
 
 
+_TRANSCRIPT_CONTENT_FORMAT = "text/vtt"
+
+
+async def _get_meeting_transcript_content(client, meeting_id: str, transcript_id: str) -> dict:
+    # The generated get_meeting_transcript_content sends no format, so Graph sees
+    # Accept */* and rejects it with 422, and it would then json.loads the VTT
+    # body. Request VTT explicitly and wrap it so the response stays JSON. Drop
+    # this once the SDK declares $format and a text response for this operation.
+    from urllib.parse import quote
+    from azure.connectors import ConnectorException
+
+    url = (
+        f"{client._connection_runtime_url}/v1.0/me/onlineMeetings/"
+        f"{quote(str(meeting_id), safe='')}/transcripts/"
+        f"{quote(str(transcript_id), safe='')}/content"
+        f"?$format={_TRANSCRIPT_CONTENT_FORMAT}"
+    )
+    response = await client.http_client.send(
+        "GET", url, body=None, headers={"Accept": _TRANSCRIPT_CONTENT_FORMAT}
+    )
+    if not (200 <= response.status < 300):
+        raise ConnectorException("GET", url, response.status, response.text, response=response)
+    headers = {name.lower(): value for name, value in (response.headers or {}).items()}
+    return {
+        "content": response.text or "",
+        "contentType": headers.get("content-type", _TRANSCRIPT_CONTENT_FORMAT),
+    }
+
+
 # Teams (App only). teamId/channelId are meant to be pinned per connection;
 # until BaaS injects them, the caller supplies them. Excluded: team/channel/
 # member management, card-and-wait, feed notifications, triggers.
@@ -1792,7 +1872,7 @@ _TEAMS_OWNER_WIDE_OPERATIONS = {
     "listMeetingTranscriptsAsync": ("list_meeting_transcripts", lambda d: {
         "meeting_id": _required(d, "meetingId"),
     }),
-    "getMeetingTranscriptContentAsync": ("get_meeting_transcript_content", lambda d: {
+    "getMeetingTranscriptContentAsync": (_get_meeting_transcript_content, lambda d: {
         "meeting_id": _required(d, "meetingId"),
         "transcript_id": _required(d, "transcriptId"),
     }),
@@ -2465,3 +2545,56 @@ _WORKIQMCP_OPERATIONS = {
 @udf.streaming_function()
 async def rayfin_workiqmcp_v1(payload: dict) -> fn.StreamResponse:
     return await _invoke_acn("workiqmcp", _WORKIQMCP_OPERATIONS, payload)
+
+
+# Single ACN dispatch: one HTTP function for every ACN connector. The platform
+# names the connector in payload.connector after validating the project's
+# declared connector and pinned version; callers cannot set it. The
+# per-connector functions above stay deployed as aliases, so moving traffic
+# between the two entry points is a server-side switch with no redeploy.
+# connector slug -> {connector version -> operation table}
+_ACN_DISPATCH = {
+    "office365users": {1: _OFFICE365USERS_OPERATIONS},
+    "sharepointonline": {1: _SHAREPOINTONLINE_OPERATIONS},
+    "office365": {1: {
+        **_OFFICE365_OPERATIONS, **_OFFICE365_OWNER_WIDE_OPERATIONS,
+        **_OFFICE365_OWNER_WRITE_OPERATIONS}},
+    "excelonlinebusiness": {1: _EXCELONLINEBUSINESS_OPERATIONS},
+    "teams": {1: {
+        **_TEAMS_OPERATIONS, **_TEAMS_OWNER_WIDE_OPERATIONS,
+        **_TEAMS_OWNER_WRITE_OPERATIONS}},
+    "onedriveforbusiness": {1: {
+        **_ONEDRIVEFORBUSINESS_OPERATIONS, **_ONEDRIVEFORBUSINESS_OWNER_WIDE_OPERATIONS,
+        **_ONEDRIVEFORBUSINESS_OWNER_WRITE_OPERATIONS}},
+    "office365groups": {1: _OFFICE365GROUPS_OPERATIONS},
+    "microsoftforms": {1: _MICROSOFTFORMS_OPERATIONS},
+    "planner": {1: _PLANNER_OPERATIONS},
+    "azuread": {1: _AZUREAD_OPERATIONS},
+    "kusto": {1: _KUSTO_OPERATIONS},
+    "visualstudioteamservices": {1: _VISUALSTUDIOTEAMSERVICES_OPERATIONS},
+    "workiqmcp": {1: _WORKIQMCP_OPERATIONS},
+}
+
+
+@udf.streaming_function()
+async def rayfin_acn_v1(payload: dict) -> fn.StreamResponse:
+    connector = payload.get("connector")
+    if not isinstance(connector, dict):
+        connector = {}
+    slug, version = connector.get("slug"), connector.get("version")
+    versions = _ACN_DISPATCH.get(slug) if isinstance(slug, str) else None
+    # bool is an int subclass, so True would otherwise select version 1.
+    operations = None
+    if versions is not None and isinstance(version, int) and not isinstance(version, bool):
+        operations = versions.get(version)
+    if operations is None:
+        logging.warning("rayfin_acn_v1: rejected connector %r version %r", slug, version)
+        return _error_response(
+            "payload.connector must name a supported ACN connector slug and version",
+            "BadRequest", "query", "400",
+        )
+
+    logging.info("rayfin_acn_v1: dispatching to %s v%s", slug, version)
+    # Adapters never see routing data.
+    routed = {key: value for key, value in payload.items() if key != "connector"}
+    return await _invoke_acn(slug, operations, routed)

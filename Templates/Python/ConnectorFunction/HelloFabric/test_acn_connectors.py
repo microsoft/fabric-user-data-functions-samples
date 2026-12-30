@@ -7,13 +7,18 @@ for the Azure Core credential and paging contracts.
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+import uuid
 import zipfile
+from aiohttp import ClientConnectionError
 import azure.connectors
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import ClientAuthenticationError
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME_URL = "https://example.azure-apim.net/apim/x/11111111111111111111111111111111"
@@ -31,6 +36,16 @@ class ConnectorException(Exception):
     def __init__(self, *args, response=None):
         super().__init__("leaks /apim/x/connection-id")
         self.status_code, self.response_body = args[-2:]
+
+
+class _TranscriptHttp:
+    def __init__(self, status, text, headers=None):
+        self.calls = []
+        self.response = types.SimpleNamespace(status=status, text=text, headers=headers or {})
+
+    async def send(self, method, url, body=None, **kwargs):
+        self.calls.append((method, url, body, kwargs))
+        return self.response
 
 
 def _mcp_server(message, headers):
@@ -484,6 +499,35 @@ class AcnAdapterTests(unittest.TestCase):
         self.assertEqual(response.headers, {"x-fabric-udf-status": "BadRequest"})
         self.assertEqual(response.media_type, "application/json")
 
+    def _invoke_transcript_content(self, status, text, headers=None):
+        http = _TranscriptHttp(status, text, headers)
+        with patch.object(FakeClient, "http_client", http, create=True), \
+                patch.object(FakeClient, "_connection_runtime_url", RUNTIME_URL, create=True):
+            response = _invoke("teams", "getMeetingTranscriptContentAsync",
+                               meetingId="MSo/a=b", transcriptId="t/1")
+        return http, response
+
+    def test_transcript_content_requests_vtt_and_wraps_it(self):
+        vtt = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.000\r\n<v A>hi</v>\r\n"
+        http, (status, body) = self._invoke_transcript_content(200, vtt, {"Content-Type": "text/vtt"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"content": vtt, "contentType": "text/vtt"})
+        [(method, url, request_body, kwargs)] = http.calls
+        self.assertEqual((method, request_body), ("GET", None))
+        self.assertEqual(url, RUNTIME_URL + "/v1.0/me/onlineMeetings/MSo%2Fa%3Db/transcripts/t%2F1/content"
+                         "?$format=text/vtt")
+        self.assertEqual(kwargs["headers"], {"Accept": "text/vtt"})
+        self.assertEqual(FakeClient.calls, [])
+
+    def test_transcript_content_maps_upstream_errors(self):
+        graph_error = json.dumps({"error": {"code": "BadRequest", "message": "Invalid format '*/*' specified."}})
+        with self.assertLogs(level="WARNING") as logs:
+            _, response = self._invoke_transcript_content(422, graph_error)
+        self.assertEqual(_error(response), {
+            "message": "Invalid format '*/*' specified.", "code": "BadRequest", "category": "api",
+            "details": "422"})
+        self.assertNotIn("connection-id", response[1] + "\n".join(logs.output))
+
     def test_errors_map_to_udf_status_and_error_code(self):
         cases = (
             (ConnectorException(404, '{"error":{"code":"NotFound","message":"m"}}'),
@@ -589,7 +633,7 @@ class AcnAdapterTests(unittest.TestCase):
         self.assertNotIn("connection-id", "\n".join(logs.output))
 
     def test_metadata_and_archives_declare_every_function(self):
-        expected = {f"rayfin_{slug}_v1" for slug in SLUGS}
+        expected = {f"rayfin_{slug}_v1" for slug in SLUGS} | {"rayfin_acn_v1"}
         metadata = json.loads((ROOT / "functions.metadata").read_text(encoding="utf-8"))
         names = {entry["name"] for entry in metadata}
         self.assertLessEqual(expected, names)
@@ -744,6 +788,148 @@ class WorkIqMcpTests(unittest.TestCase):
                 self.assertEqual((error["code"], error["details"]), ("BadRequest", "400"))
                 self.assertRegex(error["message"], pattern)
         self.assertEqual(FakeClient.calls, [])
+
+
+class _IdentityResponse:
+    def __init__(self, status=200, body=None):
+        self.status, self.body, self.released = status, body, False
+
+    async def read(self):
+        return b""
+
+    async def json(self):
+        return self.body
+
+    def release(self):
+        self.released = True
+
+
+class AcnManagedIdentityCredentialTests(unittest.IsolatedAsyncioTestCase):
+    SCOPE = "https://apihub.azure.com/.default"
+
+    def setUp(self):
+        self.response = _IdentityResponse(body={"access_token": "mi-token", "expires_on": "4102444800"})
+        self.session = types.SimpleNamespace(get=AsyncMock(return_value=self.response))
+        self.credential = app._AcnManagedIdentityCredential()
+        for patcher in (
+            patch.object(app, "_get_session", AsyncMock(return_value=self.session)),
+            patch.dict(os.environ, {
+                "IDENTITY_ENDPOINT": "http://127.0.0.1:41741/MSI/token",
+                "IDENTITY_HEADER": "identity-header",
+            }),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_gets_and_caches_the_function_identity_token(self):
+        first = await self.credential.get_token(self.SCOPE)
+        second = await self.credential.get_token(self.SCOPE)
+        self.assertEqual((first.token, first.expires_on), ("mi-token", 4102444800))
+        self.assertIs(second, first)
+        self.assertTrue(self.response.released)
+        self.session.get.assert_awaited_once_with(
+            "http://127.0.0.1:41741/MSI/token",
+            params={"resource": "https://apihub.azure.com", "api-version": "2019-08-01"},
+            headers={"X-IDENTITY-HEADER": "identity-header"},
+        )
+
+    async def test_refreshes_five_minutes_before_expiry(self):
+        for expires_on, fetches in ((1301, 0), (1300, 1)):
+            with self.subTest(expires_on=expires_on):
+                self.session.get.reset_mock()
+                self.credential._tokens["https://apihub.azure.com"] = AccessToken("old", expires_on)
+                with patch.object(app.time, "time", return_value=1000):
+                    token = await self.credential.get_token(self.SCOPE)
+                self.assertEqual(self.session.get.await_count, fetches)
+                self.assertEqual(token.token, "mi-token" if fetches else "old")
+
+    async def test_identity_failures_are_authentication_errors(self):
+        cases = (
+            ("unavailable", {"IDENTITY_ENDPOINT": ""}, None),
+            ("status", {}, _IdentityResponse(status=500)),
+            ("invalid token", {}, _IdentityResponse(body={"access_token": "t", "expires_on": "bad"})),
+            ("transport", {}, ClientConnectionError("leaks http://127.0.0.1:41741/MSI/token")),
+        )
+        for name, env, outcome in cases:
+            with self.subTest(name), patch.dict(os.environ, env):
+                if isinstance(outcome, Exception):
+                    self.session.get.side_effect = outcome
+                elif outcome is not None:
+                    self.session.get.return_value = outcome
+                with self.assertRaises(ClientAuthenticationError) as caught:
+                    await self.credential.get_token(self.SCOPE)
+                self.assertNotIn("127.0.0.1", str(caught.exception))
+                self.assertEqual(self.credential._tokens, {})
+
+
+def _dispatch(connector, operation, **input_data):
+    payload = {"operation": operation, "input": {"connectionRuntimeUrl": RUNTIME_URL, **input_data}}
+    if connector is not None:
+        payload["connector"] = connector
+    response = asyncio.run(app.rayfin_acn_v1(payload))
+    return response.status_code, b"".join(response.body).decode("utf-8")
+
+
+class AcnSingleDispatchTests(unittest.TestCase):
+    # One operation per connector, including owner-wide operations that the
+    # legacy wrappers merge into their tables.
+    OPERATIONS = (
+        ("office365users", "myProfileAsync"), ("sharepointonline", "getDataSetsAsync"),
+        ("office365", "getRoomListsAsync"), ("office365", "getEmailsAsync"),
+        ("excelonlinebusiness", "getTablesAsync"), ("teams", "getAllChannelsForTeamAsync"),
+        ("teams", "getMessagesFromChatAsync"), ("onedriveforbusiness", "getFileMetadataAsync"),
+        ("office365groups", "listGroupsAsync"), ("microsoftforms", "listFormsAsync"),
+        ("planner", "listMyTasksAsync"), ("azuread", "getGroupAsync"),
+        ("kusto", "listKustoResultsSchemaAsync"), ("visualstudioteamservices", "listAccountsAsync"),
+        ("workiqmcp", "listToolsAsync"),
+    )
+    IDS = {"teamId": "t", "userId": "u", "source": "me", "driveId": "d", "fileId": "f",
+           "groupId": "g", "chatId": "19:abc", **KUSTO}
+
+    def setUp(self):
+        FakeClient.calls, FakeClient.tokens, FakeClient.result, FakeClient.error = [], [], {"value": [1]}, None
+        FakeClient.close_error = None
+        app._acn_clients.clear()
+
+    def test_dispatch_covers_every_connector(self):
+        self.assertEqual(set(app._ACN_DISPATCH), set(SLUGS))
+        self.assertEqual({slug for slug, _ in self.OPERATIONS}, set(SLUGS))
+
+    def test_dispatch_matches_legacy_function(self):
+        for slug, operation in self.OPERATIONS:
+            with self.subTest(slug=slug, operation=operation), \
+                    patch("uuid.uuid4", return_value=uuid.UUID(int=1)):
+                FakeClient.calls = []
+                legacy = _invoke(slug, operation, accessToken="tok", **self.IDS)
+                legacy_calls = FakeClient.calls
+                FakeClient.calls = []
+                routed = _dispatch({"slug": slug, "version": 1}, operation, accessToken="tok", **self.IDS)
+                self.assertEqual(legacy[0], 200)
+                self.assertEqual(routed, legacy)
+                self.assertEqual(FakeClient.calls, legacy_calls)
+
+    def test_dispatch_errors_match_legacy_function(self):
+        legacy = _invoke("planner", "notAnOperation")
+        self.assertEqual(_dispatch({"slug": "planner", "version": 1}, "notAnOperation"), legacy)
+
+    def test_invalid_connector_is_rejected_before_any_client_call(self):
+        cases = {
+            "missing": None,
+            "not an object": "planner",
+            "unknown slug": {"slug": "nope", "version": 1},
+            "non-string slug": {"slug": ["planner"], "version": 1},
+            "unsupported version": {"slug": "planner", "version": 2},
+            "string version": {"slug": "planner", "version": "1"},
+            "bool version": {"slug": "planner", "version": True},
+            "missing version": {"slug": "planner"},
+        }
+        for name, connector in cases.items():
+            with self.subTest(name):
+                error = _error(_dispatch(connector, "listMyTasksAsync", accessToken="tok"))
+                self.assertEqual(error["code"], "BadRequest")
+                self.assertIn("payload.connector", error["message"])
+        self.assertEqual(FakeClient.calls, [])
+        self.assertEqual(FakeClient.tokens, [])
 
 
 if __name__ == "__main__":
