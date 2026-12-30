@@ -1,26 +1,31 @@
 """Run with python -B test_acn_connectors.py.
 
-Exercises the shared ACN adapter against fake clients. Install azure-connectors==1.0.0
+Exercises the shared ACN adapter against fake clients. Install azure-connectors==1.2.0
 for the Azure Core credential and paging contracts.
 """
 
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+import uuid
 import zipfile
+from aiohttp import ClientConnectionError
 import azure.connectors
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import ClientAuthenticationError
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME_URL = "https://example.azure-apim.net/apim/x/11111111111111111111111111111111"
 SLUGS = (
     "office365users", "sharepointonline", "office365", "excelonlinebusiness", "teams",
     "onedriveforbusiness", "office365groups", "microsoftforms", "planner", "azuread",
-    "kusto", "visualstudioteamservices",
+    "kusto", "visualstudioteamservices", "workiqmcp",
 )
 KUSTO = {"cluster": "https://help.kusto.windows.net", "db": "Samples", "csl": "StormEvents | take 1"}
 ADO = {"account": "contoso", "project": "Demo"}
@@ -43,16 +48,43 @@ class _TranscriptHttp:
         return self.response
 
 
+def _mcp_server(message, headers):
+    # Minimal streamable-HTTP MCP server: (status, response headers, body).
+    if "id" not in message:
+        return 202, {}, ""
+    if message["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "workiq", "version": "1"}}
+        return 200, {"mcp-session-id": "session-1"}, json.dumps(
+            {"jsonrpc": "2.0", "id": message["id"], "result": result})
+    return 200, {}, json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"tools": []}})
+
+
 class FakeClient:
     calls = []
     tokens = []
     result = {"value": []}
     error = None
     close_error = None
+    mcp = staticmethod(_mcp_server)
+    mcp_timeouts = []
 
     def __init__(self, connection_runtime_url, credential):
         self.url = connection_runtime_url
         FakeClient.tokens.append(credential)
+
+    async def invoke_work_iqmcp(self, *, input, timeout, headers, response_hook):
+        # Mirrors the SDK: hook first, then raise on non-2xx or json.loads the body.
+        FakeClient.calls.append(("invoke_work_iqmcp", {"input": input, "headers": headers}))
+        FakeClient.mcp_timeouts.append(timeout)
+        if FakeClient.error is not None:
+            raise FakeClient.error
+        status, response_headers, text = FakeClient.mcp(input, headers)
+        response_hook(types.SimpleNamespace(status=status, headers=response_headers, text=text),
+                      response_headers)
+        if status >= 300:
+            raise ConnectorException("POST", RUNTIME_URL + "/mcp", status, text)
+        return json.loads(text) if text else None
 
     def __getattr__(self, name):
         async def call(**kwargs):
@@ -95,6 +127,7 @@ def _install_stubs():
         "office365_groups": "Office365GroupsClient", "microsoft_forms": "MicrosoftFormsClient",
         "planner": "PlannerClient", "azure_ad": "AzureADClient", "kusto": "KustoClient",
         "visual_studio_team_services": "VisualStudioTeamServicesClient",
+        "workiqmcp": "WorkiqmcpClient",
     }
     for module_name, class_name in clients.items():
         module = types.ModuleType(f"azure.connectors.{module_name}")
@@ -319,6 +352,7 @@ class AcnAdapterTests(unittest.TestCase):
             "planner": "listMyTasksAsync", "azuread": "getGroupAsync",
             "kusto": "listKustoResultsSchemaAsync",
             "visualstudioteamservices": "listAccountsAsync",
+            "workiqmcp": "listToolsAsync",
         }
         self.assertEqual(set(operations), set(SLUGS))
         for slug, operation in operations.items():
@@ -611,6 +645,223 @@ class AcnAdapterTests(unittest.TestCase):
                 self.assertEqual(packed, metadata)
 
 
+class WorkIqMcpTests(unittest.TestCase):
+    def setUp(self):
+        FakeClient.calls, FakeClient.tokens, FakeClient.error = [], [], None
+        FakeClient.close_error, FakeClient.mcp, FakeClient.mcp_timeouts = None, _mcp_server, []
+        app._acn_clients.clear()
+
+    def serve(self, reply):
+        # reply(message) answers the real request; the handshake uses _mcp_server.
+        def server(message, headers):
+            if message.get("method") in ("initialize", "notifications/initialized"):
+                return _mcp_server(message, headers)
+            return reply(message)
+        FakeClient.mcp = server
+
+    @staticmethod
+    def result(message, result):
+        return 200, {}, json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    def sent(self):
+        return [(kwargs["input"], kwargs["headers"]) for _, kwargs in FakeClient.calls]
+
+    def test_list_tools_runs_the_handshake_and_returns_the_result(self):
+        tools = {"tools": [{"name": "search", "inputSchema": {"type": "object"}}], "nextCursor": "n2"}
+        self.serve(lambda message: self.result(message, tools))
+        status, body = _invoke("workiqmcp", "listToolsAsync", cursor="n1")
+        self.assertEqual((status, json.loads(body)), (200, tools))
+        (initialize, h1), (notification, h2), (request, h3) = self.sent()
+        self.assertEqual(initialize["method"], "initialize")
+        self.assertEqual(initialize["params"], {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "rayfin-udf", "version": "1"}})
+        self.assertEqual(notification, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual((request["jsonrpc"], request["method"], request["params"]),
+                         ("2.0", "tools/list", {"cursor": "n1"}))
+        self.assertNotEqual(request["id"], initialize["id"])
+        self.assertEqual(h1, {"Accept": "application/json, text/event-stream"})
+        for headers in (h2, h3):
+            self.assertEqual(headers, {"Accept": "application/json, text/event-stream",
+                                       "Mcp-Session-Id": "session-1",
+                                       "MCP-Protocol-Version": "2025-06-18"})
+        self.assertTrue(all(0 < timeout <= app._ACN_LRO_TIMEOUT_SECONDS
+                            for timeout in FakeClient.mcp_timeouts))
+
+    def test_list_tools_without_cursor_sends_empty_params(self):
+        _invoke("workiqmcp", "listToolsAsync")
+        self.assertEqual(self.sent()[-1][0]["params"], {})
+
+    def test_call_tool_passes_arguments_and_tool_errors_through(self):
+        outcome = {"content": [{"type": "text", "text": "no access"}], "isError": True}
+        self.serve(lambda message: self.result(message, outcome))
+        status, body = _invoke("workiqmcp", "callToolAsync", name="search", arguments={"query": "q"})
+        self.assertEqual((status, json.loads(body)), (200, outcome))
+        self.assertEqual(self.sent()[-1][0]["params"], {"name": "search", "arguments": {"query": "q"}})
+
+    def test_handshake_without_session_uses_negotiated_version(self):
+        def server(message, headers):
+            if message.get("method") == "initialize":
+                return 200, {}, json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                            "result": {"protocolVersion": "2025-03-26"}})
+            return _mcp_server(message, headers)
+        FakeClient.mcp = server
+        _invoke("workiqmcp", "callToolAsync", name="search")
+        _, headers = self.sent()[-1]
+        self.assertNotIn("Mcp-Session-Id", headers)
+        self.assertEqual(headers["MCP-Protocol-Version"], "2025-03-26")
+        self.assertEqual(self.sent()[-1][0]["params"], {"name": "search"})
+
+    def test_event_stream_bodies_are_parsed(self):
+        tools = {"tools": [{"name": "search"}]}
+
+        def server(message, headers):
+            if "id" not in message:
+                return 202, {}, ""
+            result = ({"protocolVersion": "2025-06-18"} if message["method"] == "initialize" else tools)
+            response = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}, indent=1)
+            data = "\n".join(f"data: {line}" for line in response.splitlines())
+            progress = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress"})
+            return 200, {"Mcp-Session-Id": "sse-session", "Content-Type": "text/event-stream"}, (
+                f": ping\n\nevent: message\ndata: {progress}\n\nid: 1\nevent: message\n{data}\n\n")
+        FakeClient.mcp = server
+        status, body = _invoke("workiqmcp", "listToolsAsync")
+        self.assertEqual((status, json.loads(body)), (200, tools))
+        self.assertEqual(self.sent()[-1][1]["Mcp-Session-Id"], "sse-session")
+
+    def test_json_rpc_errors_surface_as_connector_errors(self):
+        cases = (
+            (-32602, "Unknown tool: nope", "BadRequest", "JsonRpc-32602", "400"),
+            (-32603, "boom", "Failed", "JsonRpc-32603", "502"),
+        )
+        for code, message, udf_status, error_code, details in cases:
+            with self.subTest(code=code):
+                self.serve(lambda request: (200, {}, json.dumps({
+                    "jsonrpc": "2.0", "id": request["id"], "error": {"code": code, "message": message}})))
+                with self.assertLogs(level="WARNING"):
+                    response = _invoke("workiqmcp", "callToolAsync", name="nope")
+                self.assertEqual(json.loads(response[1])["status"], udf_status)
+                self.assertEqual(_error(response), {
+                    "message": message, "code": error_code, "category": "api", "details": details})
+
+    def test_missing_or_mismatched_response_is_a_502(self):
+        for reply in (
+            lambda request: (200, {}, json.dumps({"jsonrpc": "2.0", "id": "other", "result": {}})),
+            lambda request: (200, {}, ""),
+            lambda request: (200, {}, json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": []})),
+        ):
+            self.serve(reply)
+            with self.subTest(), self.assertLogs(level="WARNING"):
+                error = _error(_invoke("workiqmcp", "listToolsAsync"))
+            self.assertEqual((error["code"], error["details"]), ("InvalidMcpResponse", "502"))
+
+    def test_invalid_session_id_stops_before_the_request(self):
+        def server(message, headers):
+            status, _, body = _mcp_server(message, headers)
+            return status, {"Mcp-Session-Id": "bad id\r\nx"}, body
+        FakeClient.mcp = server
+        with self.assertLogs(level="WARNING"):
+            error = _error(_invoke("workiqmcp", "listToolsAsync"))
+        self.assertEqual(error["code"], "InvalidMcpResponse")
+        self.assertEqual(len(FakeClient.calls), 1)
+
+    def test_http_errors_map_without_leaking(self):
+        FakeClient.mcp = lambda message, headers: (
+            401, {}, json.dumps({"error": {"code": "Unauthorized", "message": "denied"}}))
+        with self.assertLogs(level="WARNING") as logs:
+            response = _invoke("workiqmcp", "listToolsAsync")
+        self.assertEqual(_error(response), {
+            "message": "denied", "code": "Unauthorized", "category": "api", "details": "401"})
+        self.assertNotIn("/apim/", response[1] + "\n".join(logs.output))
+
+    def test_invalid_input_is_rejected_before_any_call(self):
+        cases = (
+            ("callToolAsync", {}, "'name'"),
+            ("callToolAsync", {"name": "  "}, "'name'"),
+            ("callToolAsync", {"name": 5}, "'name'"),
+            ("callToolAsync", {"name": "search", "arguments": ["q"]}, "'arguments'"),
+            ("listToolsAsync", {"cursor": 5}, "'cursor'"),
+        )
+        for operation, data, pattern in cases:
+            with self.subTest(operation=operation, data=data):
+                error = _error(_invoke("workiqmcp", operation, **data))
+                self.assertEqual((error["code"], error["details"]), ("BadRequest", "400"))
+                self.assertRegex(error["message"], pattern)
+        self.assertEqual(FakeClient.calls, [])
+
+
+class _IdentityResponse:
+    def __init__(self, status=200, body=None):
+        self.status, self.body, self.released = status, body, False
+
+    async def read(self):
+        return b""
+
+    async def json(self):
+        return self.body
+
+    def release(self):
+        self.released = True
+
+
+class AcnManagedIdentityCredentialTests(unittest.IsolatedAsyncioTestCase):
+    SCOPE = "https://apihub.azure.com/.default"
+
+    def setUp(self):
+        self.response = _IdentityResponse(body={"access_token": "mi-token", "expires_on": "4102444800"})
+        self.session = types.SimpleNamespace(get=AsyncMock(return_value=self.response))
+        self.credential = app._AcnManagedIdentityCredential()
+        for patcher in (
+            patch.object(app, "_get_session", AsyncMock(return_value=self.session)),
+            patch.dict(os.environ, {
+                "IDENTITY_ENDPOINT": "http://127.0.0.1:41741/MSI/token",
+                "IDENTITY_HEADER": "identity-header",
+            }),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_gets_and_caches_the_function_identity_token(self):
+        first = await self.credential.get_token(self.SCOPE)
+        second = await self.credential.get_token(self.SCOPE)
+        self.assertEqual((first.token, first.expires_on), ("mi-token", 4102444800))
+        self.assertIs(second, first)
+        self.assertTrue(self.response.released)
+        self.session.get.assert_awaited_once_with(
+            "http://127.0.0.1:41741/MSI/token",
+            params={"resource": "https://apihub.azure.com", "api-version": "2019-08-01"},
+            headers={"X-IDENTITY-HEADER": "identity-header"},
+        )
+
+    async def test_refreshes_five_minutes_before_expiry(self):
+        for expires_on, fetches in ((1301, 0), (1300, 1)):
+            with self.subTest(expires_on=expires_on):
+                self.session.get.reset_mock()
+                self.credential._tokens["https://apihub.azure.com"] = AccessToken("old", expires_on)
+                with patch.object(app.time, "time", return_value=1000):
+                    token = await self.credential.get_token(self.SCOPE)
+                self.assertEqual(self.session.get.await_count, fetches)
+                self.assertEqual(token.token, "mi-token" if fetches else "old")
+
+    async def test_identity_failures_are_authentication_errors(self):
+        cases = (
+            ("unavailable", {"IDENTITY_ENDPOINT": ""}, None),
+            ("status", {}, _IdentityResponse(status=500)),
+            ("invalid token", {}, _IdentityResponse(body={"access_token": "t", "expires_on": "bad"})),
+            ("transport", {}, ClientConnectionError("leaks http://127.0.0.1:41741/MSI/token")),
+        )
+        for name, env, outcome in cases:
+            with self.subTest(name), patch.dict(os.environ, env):
+                if isinstance(outcome, Exception):
+                    self.session.get.side_effect = outcome
+                elif outcome is not None:
+                    self.session.get.return_value = outcome
+                with self.assertRaises(ClientAuthenticationError) as caught:
+                    await self.credential.get_token(self.SCOPE)
+                self.assertNotIn("127.0.0.1", str(caught.exception))
+                self.assertEqual(self.credential._tokens, {})
+
+
 def _dispatch(connector, operation, **input_data):
     payload = {"operation": operation, "input": {"connectionRuntimeUrl": RUNTIME_URL, **input_data}}
     if connector is not None:
@@ -630,6 +881,7 @@ class AcnSingleDispatchTests(unittest.TestCase):
         ("office365groups", "listGroupsAsync"), ("microsoftforms", "listFormsAsync"),
         ("planner", "listMyTasksAsync"), ("azuread", "getGroupAsync"),
         ("kusto", "listKustoResultsSchemaAsync"), ("visualstudioteamservices", "listAccountsAsync"),
+        ("workiqmcp", "listToolsAsync"),
     )
     IDS = {"teamId": "t", "userId": "u", "source": "me", "driveId": "d", "fileId": "f",
            "groupId": "g", "chatId": "19:abc", **KUSTO}
@@ -645,7 +897,8 @@ class AcnSingleDispatchTests(unittest.TestCase):
 
     def test_dispatch_matches_legacy_function(self):
         for slug, operation in self.OPERATIONS:
-            with self.subTest(slug=slug, operation=operation):
+            with self.subTest(slug=slug, operation=operation), \
+                    patch("uuid.uuid4", return_value=uuid.UUID(int=1)):
                 FakeClient.calls = []
                 legacy = _invoke(slug, operation, accessToken="tok", **self.IDS)
                 legacy_calls = FakeClient.calls
