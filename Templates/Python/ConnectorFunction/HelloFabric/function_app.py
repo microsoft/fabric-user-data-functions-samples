@@ -95,6 +95,46 @@ def _validate_telemetry_timespan(value: object) -> Optional[str]:
     return value
 
 
+async def _fetch_managed_identity_token(resource: str) -> tuple[str, float]:
+    """Gets a token for this function's system-assigned managed identity.
+
+    Calls the Functions identity endpoint directly, so the template does not
+    need azure-identity and its msal/cryptography dependencies.
+    """
+    identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
+    identity_header = os.environ.get("IDENTITY_HEADER")
+    if not identity_endpoint or not identity_header:
+        raise RuntimeError("Managed identity is unavailable")
+
+    session = await _get_session()
+    response = await session.get(
+        identity_endpoint,
+        params={
+            "resource": resource,
+            "api-version": "2019-08-01",
+        },
+        headers={"X-IDENTITY-HEADER": identity_header},
+    )
+    try:
+        if response.status != 200:
+            await response.read()
+            raise RuntimeError("Managed identity token acquisition failed")
+        token_response = await response.json()
+    finally:
+        response.release()
+
+    if not isinstance(token_response, dict):
+        raise RuntimeError("Managed identity returned an invalid token")
+    access_token = token_response.get("access_token")
+    try:
+        expires_on = float(token_response.get("expires_on", 0))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Managed identity returned an invalid token") from exc
+    if not access_token or expires_on <= time.time():
+        raise RuntimeError("Managed identity returned an invalid token")
+    return access_token, expires_on
+
+
 async def _get_telemetry_access_token() -> str:
     global _telemetry_token, _telemetry_token_expires_at
 
@@ -107,38 +147,7 @@ async def _get_telemetry_access_token() -> str:
         if _telemetry_token and now < _telemetry_token_expires_at - 60:
             return _telemetry_token
 
-        identity_endpoint = os.environ.get("IDENTITY_ENDPOINT")
-        identity_header = os.environ.get("IDENTITY_HEADER")
-        if not identity_endpoint or not identity_header:
-            raise RuntimeError("Managed identity is unavailable")
-
-        session = await _get_session()
-        response = await session.get(
-            identity_endpoint,
-            params={
-                "resource": _LOG_ANALYTICS_RESOURCE,
-                "api-version": "2019-08-01",
-            },
-            headers={"X-IDENTITY-HEADER": identity_header},
-        )
-        try:
-            if response.status != 200:
-                await response.read()
-                raise RuntimeError("Managed identity token acquisition failed")
-            token_response = await response.json()
-        finally:
-            response.release()
-
-        if not isinstance(token_response, dict):
-            raise RuntimeError("Managed identity returned an invalid token")
-        access_token = token_response.get("access_token")
-        try:
-            expires_on = float(token_response.get("expires_on", 0))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("Managed identity returned an invalid token") from exc
-        if not access_token or expires_on <= now:
-            raise RuntimeError("Managed identity returned an invalid token")
-
+        access_token, expires_on = await _fetch_managed_identity_token(_LOG_ANALYTICS_RESOURCE)
         _telemetry_token = access_token
         _telemetry_token_expires_at = expires_on
         return access_token
@@ -1206,7 +1215,7 @@ async def rayfin_eventhouse_v1(payload: dict, kustoClient: fn.FabricItem) -> fn.
 # Azure Connector Namespace (ACN) -- shared adapter for the M365 connectors
 # ---------------------------------------------------------------------------
 # The connection's access policy is bound to this function's managed identity.
-# The azure-connectors 1.0 client receives an explicit async credential. In
+# The azure-connectors 1.2 client receives an explicit async credential. In
 # exchange for its retries and typed requests it buffers rather than streams.
 # Operation names are flat camelCase and match rayfin.yml and the generated
 # TypeScript SDK 1:1; upstream JSON passes through as-is. Binary content,
@@ -1227,13 +1236,13 @@ _ACN_CONNECTORS = {
     "kusto": ("azure.connectors.kusto", "KustoClient"),
     "visualstudioteamservices": (
         "azure.connectors.visual_studio_team_services", "VisualStudioTeamServicesClient"),
+    "workiqmcp": ("azure.connectors.workiqmcp", "WorkiqmcpClient"),
 }
 # Long-running operations (Azure Data Explorer queries) poll until done; the whole
 # poll is bounded so it ends before the function's own execution limit.
 _ACN_LRO_TIMEOUT_SECONDS = 230
 # Keyed by (slug, connectionRuntimeUrl). Deliberately never closed: each client
-# owns an aiohttp pool and a credential, and rebuilding both per invocation
-# would cost a handshake and an IMDS probe.
+# owns an aiohttp pool, and rebuilding it per invocation would cost a handshake.
 _acn_clients: dict = {}
 _acn_clients_lock = asyncio.Lock()
 
@@ -1249,16 +1258,59 @@ class _AcnAccessTokenCredential:
         return AccessToken(self.token, int(time.time()) + 300)
 
 
+class _AcnManagedIdentityCredential:
+    """Async credential for this function's managed identity, shared by every cached client."""
+
+    def __init__(self):
+        self._tokens: dict = {}
+        self._lock = asyncio.Lock()
+
+    def _cached(self, resource: str):
+        token = self._tokens.get(resource)
+        if token is not None and time.time() < token.expires_on - 300:
+            return token
+        return None
+
+    async def get_token(self, *scopes, **kwargs):
+        from azure.core.credentials import AccessToken
+        from azure.core.exceptions import ClientAuthenticationError
+
+        if len(scopes) != 1:
+            raise ValueError("Managed identity supports exactly one scope")
+        resource = scopes[0].removesuffix("/.default")
+        token = self._cached(resource)
+        if token is not None:
+            return token
+
+        async with self._lock:
+            token = self._cached(resource)
+            if token is not None:
+                return token
+            try:
+                access_token, expires_on = await _fetch_managed_identity_token(resource)
+            except RuntimeError as exc:
+                raise ClientAuthenticationError(str(exc)) from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # Keeps identity endpoint failures out of _call_acn's
+                # connector-unreachable mapping, as DefaultAzureCredential did.
+                raise ClientAuthenticationError("Managed identity token acquisition failed") from exc
+            token = AccessToken(access_token, int(expires_on))
+            self._tokens[resource] = token
+            return token
+
+
+_acn_managed_identity = _AcnManagedIdentityCredential()
+
+
 def _new_acn_client(slug: str, connectionRuntimeUrl: str, credential=None):
     # Deferred so a missing module fails this connector alone, not every
     # function in the app at import time (requirements.txt is generated by Fabric).
     import importlib
-    from azure.identity.aio import DefaultAzureCredential
 
     moduleName, className = _ACN_CONNECTORS[slug]
     clientClass = getattr(importlib.import_module(moduleName), className)
     if credential is None:
-        credential = DefaultAzureCredential()
+        credential = _acn_managed_identity
     return clientClass(connectionRuntimeUrl, credential)
 
 
@@ -2340,6 +2392,161 @@ async def rayfin_visualstudioteamservices_v1(payload: dict) -> fn.StreamResponse
     return await _invoke_acn("visualstudioteamservices", _VISUALSTUDIOTEAMSERVICES_OPERATIONS, payload)
 
 
+# Work IQ MCP. The SDK exposes one raw POST to {runtimeUrl}/mcp, so the typed
+# operations below run the MCP handshake (initialize, notifications/initialized)
+# and then one JSON-RPC request, all within one invocation. Responses may be JSON
+# or a text/event-stream; the SDK only parses JSON, so the body is read from the
+# response hook. JSON-RPC errors surface like any other connector error.
+_WORKIQMCP_ACCEPT = "application/json, text/event-stream"
+_WORKIQMCP_INVALID_REQUEST_CODES = (-32600, -32601, -32602)
+
+
+def _workiqmcp_error(status: int, code: str, message: str):
+    from azure.connectors import ConnectorException
+
+    # The path is a placeholder: the real URL embeds the connection id.
+    return ConnectorException(
+        "POST", "mcp", status, json.dumps({"error": {"code": code, "message": message}})
+    )
+
+
+def _workiqmcp_message(text: str, request_id: str):
+    # A JSON body or SSE events whose data lines carry JSON-RPC messages.
+    try:
+        documents = [json.loads(text)]
+    except ValueError:
+        documents, data = [], []
+        for line in text.splitlines() + [""]:
+            if line.startswith("data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(" ") else value)
+            elif not line and data:
+                try:
+                    documents.append(json.loads("\n".join(data)))
+                except ValueError:
+                    pass
+                data = []
+    for document in documents:
+        for message in document if isinstance(document, list) else [document]:
+            if isinstance(message, dict) and message.get("id") == request_id:
+                return message
+    return None
+
+
+async def _workiqmcp_post(client, message: dict, headers: dict, timeout: float):
+    captured = {"text": "", "headers": {}}
+
+    def hook(response, response_headers):
+        captured["text"] = response.text or ""
+        captured["headers"] = {
+            str(name).lower(): value for name, value in (response_headers or {}).items()
+        }
+
+    try:
+        await client.invoke_work_iqmcp(
+            input=message, timeout=timeout, headers=dict(headers), response_hook=hook
+        )
+    except json.JSONDecodeError:
+        pass  # An SSE body; parsed from the captured text instead.
+    return captured["text"], captured["headers"]
+
+
+async def _workiqmcp_request(client, method: str, params: dict) -> dict:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ACN_LRO_TIMEOUT_SECONDS
+    headers = {"Accept": _WORKIQMCP_ACCEPT}
+
+    def remaining() -> float:
+        left = deadline - loop.time()
+        if left <= 0:
+            raise asyncio.TimeoutError()
+        return left
+
+    async def request(rpc_method: str, rpc_params: dict):
+        request_id = str(uuid.uuid4())
+        text, response_headers = await _workiqmcp_post(
+            client,
+            {"jsonrpc": "2.0", "id": request_id, "method": rpc_method, "params": rpc_params},
+            headers,
+            remaining(),
+        )
+        message = _workiqmcp_message(text, request_id)
+        if message is None:
+            raise _workiqmcp_error(
+                502, "InvalidMcpResponse", f"MCP '{rpc_method}' returned no JSON-RPC response"
+            )
+        error = message.get("error")
+        if error is not None:
+            error = error if isinstance(error, dict) else {}
+            code = error.get("code")
+            valid_code = isinstance(code, int) and not isinstance(code, bool)
+            raise _workiqmcp_error(
+                400 if code in _WORKIQMCP_INVALID_REQUEST_CODES and valid_code else 502,
+                f"JsonRpc{code}" if valid_code else "JsonRpcError",
+                error.get("message") if isinstance(error.get("message"), str)
+                else f"MCP '{rpc_method}' failed",
+            )
+        result = message.get("result")
+        if not isinstance(result, dict):
+            raise _workiqmcp_error(
+                502, "InvalidMcpResponse", f"MCP '{rpc_method}' returned no result object"
+            )
+        return result, response_headers
+
+    initialized, response_headers = await request("initialize", {
+        "protocolVersion": _MCP_PROTOCOL,
+        "capabilities": {},
+        "clientInfo": {"name": "rayfin-udf", "version": "1"},
+    })
+    session_id = response_headers.get("mcp-session-id")
+    if session_id is not None:
+        if not _mcp_header(session_id, 4096):
+            raise _workiqmcp_error(502, "InvalidMcpResponse", "MCP returned an invalid session id")
+        headers["Mcp-Session-Id"] = session_id
+    version = initialized.get("protocolVersion")
+    headers["MCP-Protocol-Version"] = version if _mcp_header(version, 64) else _MCP_PROTOCOL
+    # A notification has no id; servers answer 202 with an empty body.
+    await _workiqmcp_post(
+        client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers, remaining()
+    )
+    result, _ = await request(method, params)
+    return result
+
+
+def _workiqmcp_list_tools(d: dict) -> dict:
+    cursor = d.get("cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise TypeError("'cursor' must be a string")
+    return {"method": "tools/list", "params": {"cursor": cursor} if cursor else {}}
+
+
+def _workiqmcp_call_tool(d: dict) -> dict:
+    name = _required(d, "name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("'name' must be a non-empty string")
+    arguments = d.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        raise TypeError("'arguments' must be an object")
+    params = {"name": name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    return {"method": "tools/call", "params": params}
+
+
+# Work IQ MCP (managed identity). Tool results pass through as the MCP result:
+# {tools, nextCursor?} for listTools and a CallToolResult (which may carry
+# isError) for callTool. Sessions are not reused or deleted across invocations.
+_WORKIQMCP_OPERATIONS = {
+    "listToolsAsync": (_workiqmcp_request, _workiqmcp_list_tools),
+    "callToolAsync": (_workiqmcp_request, _workiqmcp_call_tool),
+}
+
+
+@udf.streaming_function()
+async def rayfin_workiqmcp_v1(payload: dict) -> fn.StreamResponse:
+    return await _invoke_acn("workiqmcp", _WORKIQMCP_OPERATIONS, payload)
+
+
 # Single ACN dispatch: one HTTP function for every ACN connector. The platform
 # names the connector in payload.connector after validating the project's
 # declared connector and pinned version; callers cannot set it. The
@@ -2365,6 +2572,7 @@ _ACN_DISPATCH = {
     "azuread": {1: _AZUREAD_OPERATIONS},
     "kusto": {1: _KUSTO_OPERATIONS},
     "visualstudioteamservices": {1: _VISUALSTUDIOTEAMSERVICES_OPERATIONS},
+    "workiqmcp": {1: _WORKIQMCP_OPERATIONS},
 }
 
 
