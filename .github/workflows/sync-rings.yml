@@ -126,7 +126,7 @@ jobs:
           python tools/sync_ring.py --check --branch "$TARGET_BRANCH"
           python -B -m unittest discover -s tools -p "test_*.py"
           python .github/scripts/check_zip_permissions.py
-          python -m pip install azure-connectors==1.2.0 azure-identity==1.27.1
+          python -m pip install azure-connectors==1.2.0
           python -B -m unittest discover -s Templates/Python/ConnectorFunction/HelloFabric -p "test_acn*.py"
 
       - name: Open or update the sync pull request
