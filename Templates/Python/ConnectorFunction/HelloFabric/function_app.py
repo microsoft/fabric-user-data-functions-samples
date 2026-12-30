@@ -1206,7 +1206,7 @@ async def rayfin_eventhouse_v1(payload: dict, kustoClient: fn.FabricItem) -> fn.
 # Azure Connector Namespace (ACN) -- shared adapter for the M365 connectors
 # ---------------------------------------------------------------------------
 # The connection's access policy is bound to this function's managed identity.
-# The azure-connectors 1.0 client receives an explicit async credential. In
+# The azure-connectors 1.2 client receives an explicit async credential. In
 # exchange for its retries and typed requests it buffers rather than streams.
 # Operation names are flat camelCase and match rayfin.yml and the generated
 # TypeScript SDK 1:1; upstream JSON passes through as-is. Binary content,
@@ -1227,6 +1227,7 @@ _ACN_CONNECTORS = {
     "kusto": ("azure.connectors.kusto", "KustoClient"),
     "visualstudioteamservices": (
         "azure.connectors.visual_studio_team_services", "VisualStudioTeamServicesClient"),
+    "workiqmcp": ("azure.connectors.workiqmcp", "WorkiqmcpClient"),
 }
 # Long-running operations (Azure Data Explorer queries) poll until done; the whole
 # poll is bounded so it ends before the function's own execution limit.
@@ -1522,7 +1523,10 @@ async def _call_acn(client, methodName: str, kwargs: dict, functionName: str,
             pass
 
     try:
-        result = getattr(client, methodName)(**kwargs)
+        if callable(methodName):
+            result = methodName(client, **kwargs)
+        else:
+            result = getattr(client, methodName)(**kwargs)
         if isinstance(result, AsyncItemPaged):
             # Fetch exactly one page, retaining wire names, nulls and nextLink.
             # Draining the pager would change the existing bounded response contract.
@@ -2306,3 +2310,158 @@ _VISUALSTUDIOTEAMSERVICES_OPERATIONS = {
 @udf.streaming_function()
 async def rayfin_visualstudioteamservices_v1(payload: dict) -> fn.StreamResponse:
     return await _invoke_acn("visualstudioteamservices", _VISUALSTUDIOTEAMSERVICES_OPERATIONS, payload)
+
+
+# Work IQ MCP. The SDK exposes one raw POST to {runtimeUrl}/mcp, so the typed
+# operations below run the MCP handshake (initialize, notifications/initialized)
+# and then one JSON-RPC request, all within one invocation. Responses may be JSON
+# or a text/event-stream; the SDK only parses JSON, so the body is read from the
+# response hook. JSON-RPC errors surface like any other connector error.
+_WORKIQMCP_ACCEPT = "application/json, text/event-stream"
+_WORKIQMCP_INVALID_REQUEST_CODES = (-32600, -32601, -32602)
+
+
+def _workiqmcp_error(status: int, code: str, message: str):
+    from azure.connectors import ConnectorException
+
+    # The path is a placeholder: the real URL embeds the connection id.
+    return ConnectorException(
+        "POST", "mcp", status, json.dumps({"error": {"code": code, "message": message}})
+    )
+
+
+def _workiqmcp_message(text: str, request_id: str):
+    # A JSON body or SSE events whose data lines carry JSON-RPC messages.
+    try:
+        documents = [json.loads(text)]
+    except ValueError:
+        documents, data = [], []
+        for line in text.splitlines() + [""]:
+            if line.startswith("data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(" ") else value)
+            elif not line and data:
+                try:
+                    documents.append(json.loads("\n".join(data)))
+                except ValueError:
+                    pass
+                data = []
+    for document in documents:
+        for message in document if isinstance(document, list) else [document]:
+            if isinstance(message, dict) and message.get("id") == request_id:
+                return message
+    return None
+
+
+async def _workiqmcp_post(client, message: dict, headers: dict, timeout: float):
+    captured = {"text": "", "headers": {}}
+
+    def hook(response, response_headers):
+        captured["text"] = response.text or ""
+        captured["headers"] = {
+            str(name).lower(): value for name, value in (response_headers or {}).items()
+        }
+
+    try:
+        await client.invoke_work_iqmcp(
+            input=message, timeout=timeout, headers=dict(headers), response_hook=hook
+        )
+    except json.JSONDecodeError:
+        pass  # An SSE body; parsed from the captured text instead.
+    return captured["text"], captured["headers"]
+
+
+async def _workiqmcp_request(client, method: str, params: dict) -> dict:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ACN_LRO_TIMEOUT_SECONDS
+    headers = {"Accept": _WORKIQMCP_ACCEPT}
+
+    def remaining() -> float:
+        left = deadline - loop.time()
+        if left <= 0:
+            raise asyncio.TimeoutError()
+        return left
+
+    async def request(rpc_method: str, rpc_params: dict):
+        request_id = str(uuid.uuid4())
+        text, response_headers = await _workiqmcp_post(
+            client,
+            {"jsonrpc": "2.0", "id": request_id, "method": rpc_method, "params": rpc_params},
+            headers,
+            remaining(),
+        )
+        message = _workiqmcp_message(text, request_id)
+        if message is None:
+            raise _workiqmcp_error(
+                502, "InvalidMcpResponse", f"MCP '{rpc_method}' returned no JSON-RPC response"
+            )
+        error = message.get("error")
+        if error is not None:
+            error = error if isinstance(error, dict) else {}
+            code = error.get("code")
+            valid_code = isinstance(code, int) and not isinstance(code, bool)
+            raise _workiqmcp_error(
+                400 if code in _WORKIQMCP_INVALID_REQUEST_CODES and valid_code else 502,
+                f"JsonRpc{code}" if valid_code else "JsonRpcError",
+                error.get("message") if isinstance(error.get("message"), str)
+                else f"MCP '{rpc_method}' failed",
+            )
+        result = message.get("result")
+        if not isinstance(result, dict):
+            raise _workiqmcp_error(
+                502, "InvalidMcpResponse", f"MCP '{rpc_method}' returned no result object"
+            )
+        return result, response_headers
+
+    initialized, response_headers = await request("initialize", {
+        "protocolVersion": _MCP_PROTOCOL,
+        "capabilities": {},
+        "clientInfo": {"name": "rayfin-udf", "version": "1"},
+    })
+    session_id = response_headers.get("mcp-session-id")
+    if session_id is not None:
+        if not _mcp_header(session_id, 4096):
+            raise _workiqmcp_error(502, "InvalidMcpResponse", "MCP returned an invalid session id")
+        headers["Mcp-Session-Id"] = session_id
+    version = initialized.get("protocolVersion")
+    headers["MCP-Protocol-Version"] = version if _mcp_header(version, 64) else _MCP_PROTOCOL
+    # A notification has no id; servers answer 202 with an empty body.
+    await _workiqmcp_post(
+        client, {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers, remaining()
+    )
+    result, _ = await request(method, params)
+    return result
+
+
+def _workiqmcp_list_tools(d: dict) -> dict:
+    cursor = d.get("cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise TypeError("'cursor' must be a string")
+    return {"method": "tools/list", "params": {"cursor": cursor} if cursor else {}}
+
+
+def _workiqmcp_call_tool(d: dict) -> dict:
+    name = _required(d, "name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("'name' must be a non-empty string")
+    arguments = d.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        raise TypeError("'arguments' must be an object")
+    params = {"name": name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    return {"method": "tools/call", "params": params}
+
+
+# Work IQ MCP (managed identity). Tool results pass through as the MCP result:
+# {tools, nextCursor?} for listTools and a CallToolResult (which may carry
+# isError) for callTool. Sessions are not reused or deleted across invocations.
+_WORKIQMCP_OPERATIONS = {
+    "listToolsAsync": (_workiqmcp_request, _workiqmcp_list_tools),
+    "callToolAsync": (_workiqmcp_request, _workiqmcp_call_tool),
+}
+
+
+@udf.streaming_function()
+async def rayfin_workiqmcp_v1(payload: dict) -> fn.StreamResponse:
+    return await _invoke_acn("workiqmcp", _WORKIQMCP_OPERATIONS, payload)

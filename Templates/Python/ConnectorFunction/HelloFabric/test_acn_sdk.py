@@ -1,4 +1,4 @@
-"""Contract regressions using the released azure-connectors==1.0.0 clients.
+"""Contract regressions using the released azure-connectors==1.2.0 clients.
 
 Run with python -B -m unittest discover -s . -p "test_acn*.py".
 Only Fabric bindings and the HTTP send boundary are replaced; generated SDK
@@ -95,6 +95,9 @@ class AcnSdkTests(unittest.IsolatedAsyncioTestCase):
             try:
                 for table in tables:
                     for operation, (method_name, build) in table.items():
+                        if callable(method_name):
+                            # Adapter-owned handlers bypass the generated method; tested separately.
+                            continue
                         with self.subTest(slug=slug, operation=operation):
                             method = getattr(client, method_name)
                             kwargs = build(INPUT)
@@ -113,6 +116,38 @@ class AcnSdkTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(send.await_count, 1)
             finally:
                 await client.close()
+
+    async def test_work_iq_mcp_runs_the_handshake_through_the_released_client(self):
+        client = self.app._new_acn_client(
+            "workiqmcp", RUNTIME_URL, self.app._AcnAccessTokenCredential("test-token"))
+        tools = {"tools": [{"name": "search", "inputSchema": {"type": "object"}}]}
+
+        async def send(method, url, body=None, **kwargs):
+            # The real send invokes the hook before the generated method parses the body.
+            if "id" not in body:
+                snapshot = ConnectorResponseSnapshot(202, {}, "", b"")
+            else:
+                result = {"protocolVersion": "2025-06-18"} if body["method"] == "initialize" else tools
+                text = "event: message\ndata: " + json.dumps(
+                    {"jsonrpc": "2.0", "id": body["id"], "result": result}) + "\n\n"
+                snapshot = ConnectorResponseSnapshot(
+                    200, {"Content-Type": "text/event-stream", "mcp-session-id": "s1"}, text, text.encode())
+            kwargs["response_hook"](snapshot, snapshot.headers)
+            return snapshot
+
+        mock = AsyncMock(side_effect=send)
+        try:
+            with patch.object(client.http_client, "send", mock):
+                response, body = await self.invoke("workiqmcp", "listToolsAsync", client)
+        finally:
+            await client.close()
+        self.assertEqual((response.status_code, response.headers, body), (200, {}, tools))
+        self.assertEqual([call.args[:2] for call in mock.call_args_list], [("POST", RUNTIME_URL + "/mcp")] * 3)
+        self.assertEqual([call.kwargs["body"]["method"] for call in mock.call_args_list],
+                         ["initialize", "notifications/initialized", "tools/list"])
+        self.assertEqual(mock.call_args.kwargs["headers"], {
+            "Accept": "application/json, text/event-stream", "Mcp-Session-Id": "s1",
+            "MCP-Protocol-Version": "2025-06-18"})
 
     async def test_planner_empty_successful_writes_do_not_become_errors(self):
         client = self.app._new_acn_client(
