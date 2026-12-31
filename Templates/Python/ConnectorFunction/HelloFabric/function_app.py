@@ -574,21 +574,18 @@ async def rayfin_data_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn
 
 
 # ---------------------------------------------------------------------------
-# IQ agent -- chat with the agents of the IQ application an app belongs to
+# IQ agent -- chat with one IQ agent
 # ---------------------------------------------------------------------------
-# The host writes workspaceId, appBackendId and iqApplicationId into the input;
-# the caller cannot set them. The caller names an agent, which is resolved to
-# its item on every call from the agents the IQ application offers this app.
-# Each call runs with the caller's Fabric token, so the caller's permission on
-# the agent decides access. Responses are relayed as they arrive.
+# The host writes the agent's workspaceId and itemId from the connector's config
+# into the input; the caller cannot set them. Each call runs with the caller's
+# Fabric token, so the caller's permission on the agent decides access.
+# Responses are relayed as they arrive.
 _MIQ_AGENT_TIMEOUT_SECONDS = 230
-_MIQ_AGENT_MAX_LIST_BYTES = 1024 * 1024
 _MIQ_AGENT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _MIQ_AGENT_RESOURCE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}")
-_MIQ_AGENT_NAME_MAX_LENGTH = 256
-_MIQ_AGENT_HOST_FIELDS = ("workspaceId", "appBackendId", "iqApplicationId")
+_MIQ_AGENT_TARGET_FIELDS = ("workspaceId", "itemId")
 _MIQ_AGENT_OPERATIONS = frozenset({
-    "listAgents", "createConversation", "listConversations", "getConversationTurns",
+    "createConversation", "listConversations", "getConversationTurns",
     "deleteConversation", "createResponse", "getResponse", "cancelResponse",
 })
 
@@ -670,29 +667,6 @@ async def _miq_agent_send(session, deadline, method, url, headers, body=None, qu
     )
 
 
-async def _miq_agent_resolve(response, agent):
-    """Returns the IQ agent item ID of the named agent from a successful list response."""
-    body = bytearray()
-    async for chunk in response.content.iter_any():
-        body.extend(chunk)
-        if len(body) > _MIQ_AGENT_MAX_LIST_BYTES:
-            raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is too large.")
-    try:
-        document = json.loads(bytes(body))
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid JSON.") from exc
-    agents = document.get("agents") if isinstance(document, dict) else None
-    if not isinstance(agents, list):
-        raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid.")
-    for entry in agents:
-        if isinstance(entry, dict) and entry.get("name") == agent:
-            agent_id = entry.get("iqAgentId")
-            if not isinstance(agent_id, str) or not _MIQ_AGENT_ID_PATTERN.fullmatch(agent_id):
-                raise _MiqAgentError(502, "UPSTREAM_INVALID_RESPONSE", "The agent list is not valid.")
-            return agent_id
-    raise _MiqAgentError(404, "AGENT_NOT_FOUND", "No agent with this name is available to this app.")
-
-
 @udf.generic_connection(argName="fabricClient", audienceType="Fabric")
 @udf.streaming_function()
 async def rayfin_miq_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn.StreamResponse:
@@ -704,11 +678,9 @@ async def rayfin_miq_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn.
         operation, data = payload.get("operation"), payload["input"]
         if operation not in _MIQ_AGENT_OPERATIONS:
             raise _MiqAgentError(400, "INVALID_OPERATION", "The operation is not supported.")
-        for name in _MIQ_AGENT_HOST_FIELDS:
-            _miq_agent_text(data, name, _MIQ_AGENT_ID_PATTERN)
-        agent = None if operation == "listAgents" else _miq_agent_text(
-            data, "agent", max_length=_MIQ_AGENT_NAME_MAX_LENGTH)
-        route = None if agent is None else _miq_agent_route(operation, data)
+        workspace_id, item_id = (_miq_agent_text(data, name, _MIQ_AGENT_ID_PATTERN)
+                                 for name in _MIQ_AGENT_TARGET_FIELDS)
+        method, path, query, body = _miq_agent_route(operation, data)
         origin = _miq_agent_origin()
         correlation_id = data.get("clientRequestId", str(uuid.uuid4()))
         if not _mcp_header(correlation_id, 256):
@@ -725,16 +697,8 @@ async def rayfin_miq_agent_v1(payload: dict, fabricClient: fn.FabricItem) -> fn.
         shared = await _get_session()
         session = aiohttp.ClientSession(connector=shared.connector, connector_owner=False,
                                         cookie_jar=aiohttp.DummyCookieJar())
-        agents_url = (f"{origin}/v1/workspaces/{data['workspaceId']}/iqapplications/{data['iqApplicationId']}"
-                      f"/__private/apps/{data['appBackendId']}/agents")
-        response = await _miq_agent_send(session, deadline, "GET", agents_url, headers)
-        if agent is not None and 200 <= response.status < 300:
-            agent_id = await _miq_agent_resolve(response, agent)
-            response.release()
-            response = None
-            method, path, query, body = route
-            url = f"{origin}/v1/workspaces/{data['workspaceId']}/iqagents/{agent_id}/__private/conversations{path}"
-            response = await _miq_agent_send(session, deadline, method, url, headers, body, query)
+        url = f"{origin}/v1/workspaces/{workspace_id}/iqagents/{item_id}/__private/conversations{path}"
+        response = await _miq_agent_send(session, deadline, method, url, headers, body, query)
         if 300 <= response.status < 400:
             raise _MiqAgentError(502, "UPSTREAM_REDIRECT", "Redirects are not supported.")
     except BaseException as exc:

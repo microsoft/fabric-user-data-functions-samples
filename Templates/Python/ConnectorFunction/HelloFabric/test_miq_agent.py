@@ -17,15 +17,9 @@ from multidict import CIMultiDict
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = "11111111-1111-4111-8111-111111111111"
-APP_BACKEND = "22222222-2222-4222-8222-222222222222"
-IQ_APPLICATION = "33333333-3333-4333-8333-333333333333"
 PLANNER = "44444444-4444-4444-8444-444444444444"
 TOKEN = "caller-fabric-token"
 PROMPT = "a private question"
-AGENTS = {"agents": [
-    {"name": "Planner", "description": "Plans work", "iqAgentId": PLANNER},
-    {"name": "Writer", "description": "Writes", "iqAgentId": "55555555-5555-4555-8555-555555555555"},
-]}
 CONVERSATIONS = f"/v1/workspaces/{WORKSPACE}/iqagents/{PLANNER}/__private/conversations"
 
 
@@ -71,9 +65,7 @@ class Client:
 
 
 def payload(operation, **values):
-    return {"operation": operation, "input": {
-        "workspaceId": WORKSPACE, "appBackendId": APP_BACKEND, "iqApplicationId": IQ_APPLICATION, **values,
-    }}
+    return {"operation": operation, "input": {"workspaceId": WORKSPACE, "itemId": PLANNER, **values}}
 
 
 async def body_bytes(response):
@@ -94,8 +86,6 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
             key = (request.method, request.path)
             if key in self.overrides:
                 return await self.overrides[key](request)
-            if request.path.endswith("/agents"):
-                return web.json_response(AGENTS)
             if request.path.endswith("/responses") and json.loads(body).get("stream"):
                 response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
                 await response.prepare(request)
@@ -130,19 +120,7 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, status)
         self.assertEqual(json.loads(raw)["code"], code)
 
-    async def test_list_agents_uses_host_fields_and_relays_the_list(self):
-        response, raw = await self.invoke(payload("listAgents", clientRequestId="req-1"))
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(json.loads(raw), AGENTS)
-        [(method, path, _, _, headers)] = self.requests
-        self.assertEqual((method, path), (
-            "GET", f"/v1/workspaces/{WORKSPACE}/iqapplications/{IQ_APPLICATION}/__private/apps/{APP_BACKEND}/agents"))
-        self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
-        self.assertEqual(headers["x-ms-client-request-id"], "req-1")
-        self.assertNotIn("Cookie", headers)
-
-    async def test_operations_resolve_the_agent_then_call_its_route(self):
+    async def test_operations_call_the_configured_agent_route(self):
         cases = [
             ("createConversation", {}, "POST", "", {}, {}),
             ("listConversations", {}, "GET", "", {}, None),
@@ -157,18 +135,18 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
         for operation, values, method, suffix, query, body in cases:
             with self.subTest(operation=operation, values=values):
                 self.requests.clear()
-                response, _ = await self.invoke(payload(operation, agent="Planner", **values))
+                response, _ = await self.invoke(payload(operation, clientRequestId="req-1", **values))
 
                 self.assertLess(response.status_code, 300)
-                self.assertEqual(len(self.requests), 2)
-                self.assertTrue(self.requests[0][1].endswith("/agents"))
-                sent_method, sent_path, sent_query, sent_body, headers = self.requests[1]
+                [(sent_method, sent_path, sent_query, sent_body, headers)] = self.requests
                 self.assertEqual((sent_method, sent_path, sent_query), (method, CONVERSATIONS + suffix, query))
                 self.assertEqual(json.loads(sent_body) if sent_body else None, body)
                 self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
+                self.assertEqual(headers["x-ms-client-request-id"], "req-1")
+                self.assertNotIn("Cookie", headers)
 
     async def test_streamed_response_is_relayed_with_its_content_type(self):
-        response, raw = await self.invoke(payload("createResponse", agent="Planner", request={"input": PROMPT, "stream": True}))
+        response, raw = await self.invoke(payload("createResponse", request={"input": PROMPT, "stream": True}))
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.media_type, "text/event-stream")
@@ -177,36 +155,20 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(TOKEN, logged)
         self.assertNotIn(PROMPT, logged)
 
-    async def test_unknown_agent_is_not_found_without_calling_an_agent(self):
-        response, raw = await self.invoke(payload("createConversation", agent="planner"))
+    async def test_agent_errors_are_relayed_unchanged(self):
+        for status in (403, 404, 502, 503):
+            with self.subTest(status=status):
+                async def failing(_request, status=status):
+                    return web.json_response({"error": {"code": f"E{status}"}}, status=status)
 
-        self.assert_error(response, raw, 404, "AGENT_NOT_FOUND")
-        self.assertEqual(len(self.requests), 1)
+                self.requests.clear()
+                self.overrides[("POST", CONVERSATIONS)] = failing
 
-    async def test_list_failure_is_relayed_for_agent_operations(self):
-        async def forbidden(_request):
-            return web.json_response({"error": "app not in this IQ application"}, status=404)
+                response, raw = await self.invoke(payload("createConversation"))
 
-        list_path = f"/v1/workspaces/{WORKSPACE}/iqapplications/{IQ_APPLICATION}/__private/apps/{APP_BACKEND}/agents"
-        self.overrides[("GET", list_path)] = forbidden
-
-        response, raw = await self.invoke(payload("createConversation", agent="Planner"))
-
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(json.loads(raw), {"error": "app not in this IQ application"})
-        self.assertEqual(len(self.requests), 1)
-
-    async def test_invalid_list_is_a_bad_gateway(self):
-        async def invalid(_request):
-            return web.json_response({"agents": [{"name": "Planner", "iqAgentId": "../other"}]})
-
-        list_path = f"/v1/workspaces/{WORKSPACE}/iqapplications/{IQ_APPLICATION}/__private/apps/{APP_BACKEND}/agents"
-        self.overrides[("GET", list_path)] = invalid
-
-        response, raw = await self.invoke(payload("createConversation", agent="Planner"))
-
-        self.assert_error(response, raw, 502, "UPSTREAM_INVALID_RESPONSE")
-        self.assertEqual(len(self.requests), 1)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(json.loads(raw), {"error": {"code": f"E{status}"}})
+                self.assertEqual(len(self.requests), 1)
 
     async def test_redirects_are_not_followed(self):
         async def redirect(_request):
@@ -214,24 +176,25 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.overrides[("POST", CONVERSATIONS)] = redirect
 
-        response, raw = await self.invoke(payload("createConversation", agent="Planner"))
+        response, raw = await self.invoke(payload("createConversation"))
 
         self.assert_error(response, raw, 502, "UPSTREAM_REDIRECT")
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.requests), 1)
 
     async def test_invalid_input_fails_before_any_call_or_token(self):
         cases = [
             ("payload is not an object", "not-a-dict"),
-            ("unknown operation", payload("deleteAgent", agent="Planner")),
-            ("missing host field", {"operation": "listAgents", "input": {"workspaceId": WORKSPACE}}),
-            ("host field is not a GUID", payload("listAgents", iqApplicationId="../x")),
-            ("missing agent", payload("createConversation")),
-            ("conversation ID with a path", payload("deleteConversation", agent="Planner", conversationId="../conv")),
-            ("response ID with a query", payload("cancelResponse", agent="Planner", responseId="resp?x=1")),
-            ("request is not an object", payload("createResponse", agent="Planner", request="hi")),
-            ("stream is not a boolean", payload("getResponse", agent="Planner", responseId="r", stream="yes")),
-            ("negative startingAfter", payload("getResponse", agent="Planner", responseId="r", startingAfter=-1)),
-            ("header injection", payload("listAgents", clientRequestId="a\r\nb")),
+            ("unknown operation", payload("deleteAgent")),
+            ("missing itemId", {"operation": "listConversations", "input": {"workspaceId": WORKSPACE}}),
+            ("missing workspaceId", {"operation": "listConversations", "input": {"itemId": PLANNER}}),
+            ("itemId is not a GUID", payload("listConversations", itemId="../x")),
+            ("workspaceId is not a GUID", payload("listConversations", workspaceId="ws/../x")),
+            ("conversation ID with a path", payload("deleteConversation", conversationId="../conv")),
+            ("response ID with a query", payload("cancelResponse", responseId="resp?x=1")),
+            ("request is not an object", payload("createResponse", request="hi")),
+            ("stream is not a boolean", payload("getResponse", responseId="r", stream="yes")),
+            ("negative startingAfter", payload("getResponse", responseId="r", startingAfter=-1)),
+            ("header injection", payload("listConversations", clientRequestId="a\r\nb")),
         ]
         for name, body in cases:
             with self.subTest(name):
@@ -244,7 +207,7 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
 
     async def test_missing_token_is_unauthorized(self):
-        response, raw = await self.invoke(payload("listAgents"), Client(token=""))
+        response, raw = await self.invoke(payload("listConversations"), Client(token=""))
 
         self.assert_error(response, raw, 401, "AUTHENTICATION_FAILED")
         self.assertEqual(self.requests, [])
