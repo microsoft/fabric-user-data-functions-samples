@@ -124,8 +124,15 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("createConversation", {}, "POST", "", {}, {}),
             ("listConversations", {}, "GET", "", {}, None),
+            ("listConversations", {"limit": 5, "order": "desc", "after": "cnv-1", "before": "cnv-9"}, "GET", "",
+             {"limit": "5", "order": "desc", "after": "cnv-1", "before": "cnv-9"}, None),
             ("getConversationTurns", {"conversationId": "conv_1"}, "GET", "/conv_1/turns", {}, None),
+            ("getConversationTurns", {"conversationId": "conv_1", "limit": 2, "after": "turn-1"}, "GET",
+             "/conv_1/turns", {"limit": "2", "after": "turn-1"}, None),
             ("deleteConversation", {"conversationId": "conv_1"}, "DELETE", "/conv_1", {}, None),
+            ("getConversationTitle", {"conversationId": "conv_1"}, "GET", "/conv_1/title", {}, None),
+            ("setConversationTitle", {"conversationId": "conv_1", "title": "Trip plan"}, "PUT", "/conv_1/title", {},
+             {"title": "Trip plan"}),
             ("createResponse", {"request": {"input": PROMPT}}, "POST", "/responses", {}, {"input": PROMPT}),
             ("getResponse", {"responseId": "resp_1"}, "GET", "/responses/resp_1", {}, None),
             ("getResponse", {"responseId": "resp_1", "stream": True, "startingAfter": 7}, "GET", "/responses/resp_1",
@@ -170,6 +177,19 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(raw), {"error": {"code": f"E{status}"}})
                 self.assertEqual(len(self.requests), 1)
 
+    async def test_title_not_ready_is_relayed_unchanged(self):
+        error = {"error": {"code": "conversation_title_not_ready", "message": "Titles aren't available yet."}}
+
+        async def not_ready(_request):
+            return web.json_response(error, status=503)
+
+        self.overrides[("PUT", CONVERSATIONS + "/conv_1/title")] = not_ready
+
+        response, raw = await self.invoke(payload("setConversationTitle", conversationId="conv_1", title="Trip"))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(json.loads(raw), error)
+
     async def test_redirects_are_not_followed(self):
         async def redirect(_request):
             raise web.HTTPFound("https://elsewhere.example/steal")
@@ -194,6 +214,14 @@ class MiqAgentAdapterTests(unittest.IsolatedAsyncioTestCase):
             ("request is not an object", payload("createResponse", request="hi")),
             ("stream is not a boolean", payload("getResponse", responseId="r", stream="yes")),
             ("negative startingAfter", payload("getResponse", responseId="r", startingAfter=-1)),
+            ("limit is zero", payload("listConversations", limit=0)),
+            ("limit is a string", payload("listConversations", limit="5")),
+            ("unknown order", payload("listConversations", order="newest")),
+            ("cursor with a query", payload("getConversationTurns", conversationId="c", after="t&limit=1")),
+            ("missing title", payload("setConversationTitle", conversationId="c")),
+            ("blank title", payload("setConversationTitle", conversationId="c", title="  ")),
+            ("title is not a string", payload("setConversationTitle", conversationId="c", title=["x"])),
+            ("title without a conversation", payload("getConversationTitle")),
             ("header injection", payload("listConversations", clientRequestId="a\r\nb")),
         ]
         for name, body in cases:

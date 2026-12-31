@@ -585,9 +585,10 @@ _MIQ_AGENT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-
 _MIQ_AGENT_RESOURCE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _MIQ_AGENT_TARGET_FIELDS = ("workspaceId", "itemId")
 _MIQ_AGENT_OPERATIONS = frozenset({
-    "createConversation", "listConversations", "getConversationTurns",
-    "deleteConversation", "createResponse", "getResponse", "cancelResponse",
+    "createConversation", "listConversations", "getConversationTurns", "deleteConversation",
+    "getConversationTitle", "setConversationTitle", "createResponse", "getResponse", "cancelResponse",
 })
+_MIQ_AGENT_ORDERS = ("asc", "desc")
 
 
 class _MiqAgentError(Exception):
@@ -619,18 +620,43 @@ def _miq_agent_text(data, name, pattern=None, max_length=256):
     return value
 
 
+def _miq_agent_paging(data):
+    """Returns the paging query (limit, order, after, before) for a list; the agent validates the values."""
+    query = {}
+    if "limit" in data:
+        limit = data["limit"]
+        if type(limit) is not int or limit < 1:
+            raise _MiqAgentError(400, "INVALID_INPUT", "limit must be a positive integer.")
+        query["limit"] = str(limit)
+    if "order" in data:
+        if data["order"] not in _MIQ_AGENT_ORDERS:
+            raise _MiqAgentError(400, "INVALID_INPUT", "order must be 'asc' or 'desc'.")
+        query["order"] = data["order"]
+    for cursor in ("after", "before"):
+        if cursor in data:
+            query[cursor] = _miq_agent_text(data, cursor, _MIQ_AGENT_RESOURCE_ID_PATTERN)
+    return query or None
+
+
 def _miq_agent_route(operation, data):
     """Returns (method, path under the agent's conversations route, query, body) for an operation."""
     conversations = ""
     if operation == "createConversation":
         return "POST", conversations, None, {}
     if operation == "listConversations":
-        return "GET", conversations, None, None
-    if operation in ("getConversationTurns", "deleteConversation"):
+        return "GET", conversations, _miq_agent_paging(data), None
+    if operation in ("getConversationTurns", "deleteConversation", "getConversationTitle", "setConversationTitle"):
         conversation_id = _miq_agent_text(data, "conversationId", _MIQ_AGENT_RESOURCE_ID_PATTERN)
         if operation == "deleteConversation":
             return "DELETE", f"{conversations}/{conversation_id}", None, None
-        return "GET", f"{conversations}/{conversation_id}/turns", None, None
+        if operation == "getConversationTitle":
+            return "GET", f"{conversations}/{conversation_id}/title", None, None
+        if operation == "setConversationTitle":
+            title = data.get("title")
+            if not isinstance(title, str) or not title.strip():
+                raise _MiqAgentError(400, "INVALID_INPUT", "title must be a non-empty string.")
+            return "PUT", f"{conversations}/{conversation_id}/title", None, {"title": title}
+        return "GET", f"{conversations}/{conversation_id}/turns", _miq_agent_paging(data), None
     if operation == "createResponse":
         request = data.get("request")
         if not isinstance(request, dict):
